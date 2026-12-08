@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 // License terms: https://www.mozilla.org/MPL/2.0/
 
+//! 来源摄取、证据持久化与 Agent 任务创建。
+//!
+//! 这里只做确定性工作：抓取条目、校验公开链接、计算哈希、去重、写证据与排队任务。
+//! “这条证据是什么、该查哪些资料、如何归档”由 Agent 决定。
+
 use crate::{
-    ai,
-    models::Extraction,
-    providers::{self, IncomingItem, SourceRow},
+    agent::engine,
+    models::{CreateTaskInput, SourceInput, SubmissionInput},
+    net,
+    providers::{self, IncomingItem, ProviderError, SourceRow},
     state::AppState,
 };
 use chrono::Utc;
@@ -14,239 +20,583 @@ use sqlx::Row;
 use url::Url;
 use uuid::Uuid;
 
+const MAX_TITLE: usize = 1_000;
+const MAX_BODY: usize = 200_000;
+const MAX_TASKS_PER_POLL: usize = 20;
+
+#[derive(Debug, Clone)]
+pub struct Ingested {
+    pub id: String,
+    pub inserted: bool,
+    pub duplicate_of: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreatedTask {
+    pub id: String,
+    pub evidence_id: Option<String>,
+    pub goal: String,
+    pub runtime: String,
+}
+
+pub fn validate_public_link(value: &str) -> Result<Url, String> {
+    net::validate_public_link(value)?;
+    Url::parse(value).map_err(|_| "链接格式无效".to_owned())
+}
+
+pub fn content_hash(title: &str, content: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(title.trim().as_bytes());
+    hasher.update(b"\n");
+    hasher.update(content.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+pub async fn ensure_source(
+    state: &AppState,
+    id: Option<&str>,
+    name: &str,
+    kind: &str,
+    config: &Value,
+    enabled: bool,
+) -> Result<String, String> {
+    if !matches!(
+        kind,
+        "github_releases" | "rss" | "atom" | "manual" | "community" | "website" | "telegram"
+    ) {
+        return Err("不支持的数据源类型".into());
+    }
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 120 || config.to_string().len() > 8_192 {
+        return Err("数据源名称或配置长度无效".into());
+    }
+    if let Some(existing) =
+        sqlx::query_scalar::<_, String>("SELECT id FROM sources WHERE name=? AND kind=? LIMIT 1")
+            .bind(name)
+            .bind(kind)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|_| "查询数据源失败".to_owned())?
+    {
+        return Ok(existing);
+    }
+    let id = id
+        .map(str::to_owned)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    sqlx::query("INSERT INTO sources(id,name,kind,config_json,enabled) VALUES (?,?,?,?,?)")
+        .bind(&id)
+        .bind(name)
+        .bind(kind)
+        .bind(config.to_string())
+        .bind(if enabled { 1_i64 } else { 0_i64 })
+        .execute(&state.db)
+        .await
+        .map_err(|_| "保存数据源失败".to_owned())?;
+    Ok(id)
+}
+
+pub async fn add_source(state: &AppState, input: SourceInput) -> Result<String, String> {
+    match input.kind.as_str() {
+        "github_releases" => {
+            let repo = input
+                .config
+                .get("repo")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let parts: Vec<_> = repo.split('/').collect();
+            if parts.len() != 2
+                || parts.iter().any(|part| {
+                    part.is_empty()
+                        || !part
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+                })
+            {
+                return Err("GitHub 配置需要 repo: owner/repo".into());
+            }
+        }
+        "rss" | "atom" => {
+            let url = input
+                .config
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let parsed = validate_public_link(url)?;
+            if parsed.scheme() != "https" {
+                return Err("RSS/Atom 地址必须使用 HTTPS".into());
+            }
+        }
+        _ => {}
+    }
+    ensure_source(
+        state,
+        None,
+        &input.name,
+        &input.kind,
+        &input.config,
+        input.enabled,
+    )
+    .await
+}
+
+/// 写入一条证据。相同来源与外部 ID 只在内容变化时追加修订。
+pub async fn ingest_evidence(
+    state: &AppState,
+    source_id: &str,
+    external_id: &str,
+    url: &str,
+    title: &str,
+    content: &str,
+) -> Result<Ingested, String> {
+    validate_public_link(url)?;
+    let title = title.trim();
+    if title.is_empty() || title.chars().count() > MAX_TITLE || content.len() > MAX_BODY {
+        return Err("标题或正文超出允许范围".into());
+    }
+    if external_id.trim().is_empty() || external_id.len() > 512 {
+        return Err("来源外部 ID 无效".into());
+    }
+    let hash = content_hash(title, content);
+
+    if let Some(row) = sqlx::query(
+        "SELECT id,content_hash,revision FROM evidence WHERE source_id=? AND external_id=?",
+    )
+    .bind(source_id)
+    .bind(external_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| "检查重复来源记录失败".to_owned())?
+    {
+        let id: String = row.get("id");
+        let old_hash: String = row.get("content_hash");
+        if old_hash == hash {
+            return Ok(Ingested {
+                id,
+                inserted: false,
+                duplicate_of: None,
+            });
+        }
+        let revision: i64 = row.get::<i64, _>("revision") + 1;
+        sqlx::query(
+            "UPDATE evidence SET url=?,title=?,content=?,content_hash=?,revision=?,fetched_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",
+        )
+        .bind(url)
+        .bind(title)
+        .bind(content)
+        .bind(&hash)
+        .bind(revision)
+        .bind(&id)
+        .execute(&state.db)
+        .await
+        .map_err(|_| "更新来源记录失败".to_owned())?;
+        sqlx::query(
+            "INSERT INTO evidence_revisions(id,evidence_id,revision,title,content,content_hash) VALUES (?,?,?,?,?,?)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(&id)
+        .bind(revision)
+        .bind(title)
+        .bind(content)
+        .bind(&hash)
+        .execute(&state.db)
+        .await
+        .map_err(|_| "保存证据修订失败".to_owned())?;
+        return Ok(Ingested {
+            id,
+            inserted: false,
+            duplicate_of: None,
+        });
+    }
+
+    let duplicate_of: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM evidence WHERE content_hash=? OR url=? ORDER BY fetched_at LIMIT 1",
+    )
+    .bind(&hash)
+    .bind(url)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| "检查重复内容失败".to_owned())?;
+
+    let id = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO evidence(id,source_id,external_id,url,title,content,content_hash,duplicate_of)
+         VALUES (?,?,?,?,?,?,?,?)",
+    )
+    .bind(&id)
+    .bind(source_id)
+    .bind(external_id)
+    .bind(url)
+    .bind(title)
+    .bind(content)
+    .bind(&hash)
+    .bind(&duplicate_of)
+    .execute(&state.db)
+    .await
+    .map_err(|_| "保存来源记录失败".to_owned())?;
+    sqlx::query(
+        "INSERT INTO evidence_revisions(id,evidence_id,revision,title,content,content_hash) VALUES (?,?,1,?,?,?)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(&id)
+    .bind(title)
+    .bind(content)
+    .bind(&hash)
+    .execute(&state.db)
+    .await
+    .map_err(|_| "保存证据初版失败".to_owned())?;
+
+    Ok(Ingested {
+        id,
+        inserted: true,
+        duplicate_of,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_task(
+    state: &AppState,
+    kind: &str,
+    goal: &str,
+    trigger: &str,
+    input: Value,
+    instructions: &str,
+    runtime: Option<&str>,
+    model: Option<&str>,
+) -> Result<String, String> {
+    let kind = kind.trim();
+    let goal = goal.trim();
+    if kind.is_empty() || kind.chars().count() > 60 {
+        return Err("任务类型无效".into());
+    }
+    if goal.is_empty() || goal.chars().count() > 4_000 {
+        return Err("任务目标不能为空且不能超过 4000 字符".into());
+    }
+    if instructions.chars().count() > 4_000 {
+        return Err("任务指令不能超过 4000 字符".into());
+    }
+    if input.to_string().len() > 64 * 1024 {
+        return Err("任务输入过大".into());
+    }
+    let runtime = runtime
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| state.cfg.agent.runtime.as_str())
+        .to_owned();
+    if !matches!(runtime.as_str(), "native" | "opencode") {
+        return Err("运行时必须是 native 或 opencode".into());
+    }
+    let trigger = match trigger {
+        "schedule" | "event" | "submission" | "resume" => trigger,
+        _ => "manual",
+    };
+    let id = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO agent_tasks(id,kind,goal,trigger,state,runtime,model,input_json,instructions)
+         VALUES (?,?,?,?,'queued',?,?,?,?)",
+    )
+    .bind(&id)
+    .bind(kind)
+    .bind(goal)
+    .bind(trigger)
+    .bind(&runtime)
+    .bind(model.map(str::trim).filter(|value| !value.is_empty()))
+    .bind(input.to_string())
+    .bind(instructions.trim())
+    .execute(&state.db)
+    .await
+    .map_err(|_| "创建任务失败".to_owned())?;
+    let _ = crate::agent::journal::append_event(
+        &state.db,
+        &id,
+        "task",
+        &json!({"event":"created","kind":kind,"trigger":trigger,"runtime":runtime}),
+    )
+    .await;
+    Ok(id)
+}
+
+pub async fn create_task(state: &AppState, input: CreateTaskInput) -> Result<CreatedTask, String> {
+    let manual_source = ensure_source(
+        state,
+        Some("community-submissions"),
+        "社区投稿",
+        "community",
+        &json!({}),
+        false,
+    )
+    .await?;
+
+    let mut payload = json!({});
+    let evidence_id = if let Some(evidence_id) = input
+        .evidence_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let exists: Option<String> = sqlx::query_scalar("SELECT id FROM evidence WHERE id=?")
+            .bind(evidence_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|_| "查询证据失败".to_owned())?;
+        if exists.is_none() {
+            return Err("指定的证据不存在".into());
+        }
+        Some(evidence_id.to_owned())
+    } else if let Some(source) = input.source.clone() {
+        let source_id = add_source(state, source).await?;
+        payload["source_id"] = json!(source_id);
+        None
+    } else if let Some(url) = input
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let parsed = validate_public_link(url)?;
+        let title = input
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| parsed.host_str().unwrap_or("社区投稿").to_owned());
+        let ingested = ingest_evidence(
+            state,
+            &manual_source,
+            &format!("task:{url}"),
+            url,
+            &title,
+            &input.body,
+        )
+        .await?;
+        payload["url"] = json!(url);
+        payload["title"] = json!(title);
+        Some(ingested.id)
+    } else {
+        return Err("需要 evidence_id、source 或 url 之一".into());
+    };
+
+    if let Some(evidence_id) = &evidence_id {
+        payload["evidence_id"] = json!(evidence_id);
+    }
+    if input.context.is_object() {
+        if let Some(map) = payload.as_object_mut() {
+            if let Some(context) = input.context.as_object() {
+                for (key, value) in context {
+                    map.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
+    let goal = input
+        .goal
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            input
+                .title
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+                .map(|title| format!("处理补丁来源：{}", title.trim()))
+                .unwrap_or_else(|| "把来源记录整理为可审核的汉化补丁归档方案".into())
+        });
+    let id = insert_task(
+        state,
+        &input.kind,
+        &goal,
+        "manual",
+        payload,
+        &input.instructions,
+        input.runtime.as_deref(),
+        input.model.as_deref(),
+    )
+    .await?;
+    let task = CreatedTask {
+        id: id.clone(),
+        evidence_id,
+        goal,
+        runtime: input
+            .runtime
+            .unwrap_or_else(|| state.cfg.agent.runtime.as_str().to_owned()),
+    };
+    engine::spawn(state.clone(), id);
+    Ok(task)
+}
+
+pub async fn process_submission(state: &AppState, input: SubmissionInput) -> Result<Value, String> {
+    let url = validate_public_link(input.url.trim())?;
+    let title = if input.title.trim().is_empty() {
+        url.host_str().unwrap_or("社区投稿").to_owned()
+    } else {
+        input.title.trim().to_owned()
+    };
+    let source_id = ensure_source(
+        state,
+        Some("community-submissions"),
+        "社区投稿",
+        "community",
+        &json!({}),
+        false,
+    )
+    .await?;
+    let ingested = ingest_evidence(
+        state,
+        &source_id,
+        &format!("submission:{}", url.as_str()),
+        url.as_str(),
+        &title,
+        &input.body,
+    )
+    .await?;
+    if !ingested.inserted {
+        return Ok(json!({
+            "accepted": true,
+            "queued": false,
+            "duplicate": ingested.duplicate_of.is_some(),
+            "evidence_id": ingested.id,
+        }));
+    }
+    let task_id = insert_task(
+        state,
+        "ingest_source",
+        &format!("处理社区投稿：{title}"),
+        "submission",
+        json!({"evidence_id": ingested.id, "url": url.as_str(), "title": title}),
+        "",
+        None,
+        None,
+    )
+    .await?;
+    engine::spawn(state.clone(), task_id.clone());
+    Ok(json!({
+        "accepted": true,
+        "queued": true,
+        "task_id": task_id,
+        "evidence_id": ingested.id,
+        "duplicate": ingested.duplicate_of.is_some(),
+    }))
+}
+
 pub async fn poll_source(state: &AppState, source_id: &str) -> Result<usize, String> {
-    let run_id = Uuid::new_v4().to_string();
-    let source_row = sqlx::query("SELECT id, kind, config_json, enabled FROM sources WHERE id = ?")
+    let row = sqlx::query("SELECT id,kind,config_json,enabled FROM sources WHERE id=?")
         .bind(source_id)
         .fetch_optional(&state.db)
         .await
-        .map_err(|_| "读取数据源失败".to_owned())?;
-    let Some(source_row) = source_row else {
-        return Err("数据源不存在".into());
-    };
-    if !source_row.get::<i64, _>("enabled").eq(&1) {
+        .map_err(|_| "读取数据源失败".to_owned())?
+        .ok_or_else(|| "数据源不存在".to_owned())?;
+    if row.get::<i64, _>("enabled") != 1 {
         return Ok(0);
     }
     let source = SourceRow {
-        id: source_row.get("id"),
-        kind: source_row.get("kind"),
-        config: serde_json::from_str(source_row.get::<&str, _>("config_json"))
-            .unwrap_or(Value::Null),
+        id: row.get("id"),
+        kind: row.get("kind"),
+        config: serde_json::from_str(row.get::<&str, _>("config_json")).unwrap_or(Value::Null),
     };
-    let _ = sqlx::query("INSERT INTO job_runs(id, job_type, source_id, state) VALUES (?, 'source_poll', ?, 'running')")
-        .bind(&run_id).bind(source_id).execute(&state.db).await;
-    let fetched = fetch_with_retries(&source, &state.http).await;
+    let fetched = fetch_with_retries(&source, &state.http, state.cfg.github_token.as_deref()).await;
     let result = match fetched {
         Ok(items) => {
-            let mut inserted = 0;
+            let mut queued = 0usize;
             for item in items {
-                match process_item(state, &source, item).await {
-                    Ok(new_item) => inserted += usize::from(new_item),
-                    Err(err) => {
-                        tracing::warn!(source_id = %source_id, "单条来源记录处理失败：{}", err)
+                if queued >= MAX_TASKS_PER_POLL {
+                    break;
+                }
+                match process_source_item(state, &source, item).await {
+                    Ok(true) => queued += 1,
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(source_id = %source_id, "单条来源记录处理失败：{error}")
                     }
                 }
             }
-            let _ = sqlx::query(
-                "UPDATE sources SET last_checked_at = ?, last_error = NULL WHERE id = ?",
-            )
-            .bind(Utc::now().to_rfc3339())
-            .bind(source_id)
-            .execute(&state.db)
-            .await;
-            let _ = sqlx::query(
-                "UPDATE job_runs SET state='succeeded', finished_at=?, detail=? WHERE id=?",
-            )
-            .bind(Utc::now().to_rfc3339())
-            .bind(format!("新增或去重处理 {inserted} 条记录"))
-            .bind(&run_id)
-            .execute(&state.db)
-            .await;
-            Ok(inserted)
+            let _ = sqlx::query("UPDATE sources SET last_checked_at=?,last_error=NULL WHERE id=?")
+                .bind(Utc::now().to_rfc3339())
+                .bind(source_id)
+                .execute(&state.db)
+                .await;
+            Ok(queued)
         }
-        Err(err) => {
-            // reqwest 错误的 Display 可能包含完整 URL 和查询令牌，只记录固定错误类别。
-            let safe_message = match err {
-                providers::ProviderError::InvalidConfig(_) => "数据源配置无效".to_owned(),
-                providers::ProviderError::Request(_) => "数据源请求失败".to_owned(),
-                providers::ProviderError::Parse(_) => "数据源响应无效".to_owned(),
-                providers::ProviderError::Unsupported => "该数据源类型尚不支持采集".to_owned(),
+        Err(error) => {
+            let safe_message = match error {
+                ProviderError::InvalidConfig(_) => "数据源配置无效",
+                ProviderError::Request(_) => "数据源请求失败",
+                ProviderError::Parse(_) => "数据源响应无效",
+                ProviderError::Unsupported => "该数据源类型尚不支持采集",
             };
-            let _ =
-                sqlx::query("UPDATE sources SET last_checked_at = ?, last_error = ? WHERE id = ?")
-                    .bind(Utc::now().to_rfc3339())
-                    .bind(&safe_message)
-                    .bind(source_id)
-                    .execute(&state.db)
-                    .await;
-            let _ = sqlx::query(
-                "UPDATE job_runs SET state='failed', finished_at=?, detail=? WHERE id=?",
-            )
-            .bind(Utc::now().to_rfc3339())
-            .bind(&safe_message)
-            .bind(&run_id)
-            .execute(&state.db)
-            .await;
-            Err(safe_message)
+            let _ = sqlx::query("UPDATE sources SET last_checked_at=?,last_error=? WHERE id=?")
+                .bind(Utc::now().to_rfc3339())
+                .bind(safe_message)
+                .bind(source_id)
+                .execute(&state.db)
+                .await;
+            Err(safe_message.to_owned())
         }
     };
     result
 }
 
+async fn process_source_item(
+    state: &AppState,
+    source: &SourceRow,
+    item: IncomingItem,
+) -> Result<bool, String> {
+    let ingested = ingest_evidence(
+        state,
+        &source.id,
+        &item.external_id,
+        &item.url,
+        &item.title,
+        &item.content,
+    )
+    .await?;
+    if !ingested.inserted || ingested.duplicate_of.is_some() {
+        return Ok(false);
+    }
+    let existing: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM agent_tasks WHERE json_extract(input_json,'$.evidence_id')=? AND state IN ('queued','running','waiting_review','paused') LIMIT 1",
+    )
+    .bind(&ingested.id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| "检查重复任务失败".to_owned())?;
+    if existing.is_some() {
+        return Ok(false);
+    }
+    let task_id = insert_task(
+        state,
+        "ingest_source",
+        &format!("处理来自数据源的新来源记录：{}", item.title.trim()),
+        "schedule",
+        json!({
+            "evidence_id": ingested.id,
+            "source_id": source.id,
+            "url": item.url,
+            "title": item.title,
+        }),
+        "",
+        None,
+        None,
+    )
+    .await?;
+    engine::spawn(state.clone(), task_id);
+    Ok(true)
+}
+
 async fn fetch_with_retries(
     source: &SourceRow,
     http: &reqwest::Client,
-) -> Result<Vec<IncomingItem>, providers::ProviderError> {
+    github_token: Option<&str>,
+) -> Result<Vec<IncomingItem>, ProviderError> {
     for attempt in 0..3 {
-        match providers::fetch_source(source, http).await {
-            Err(providers::ProviderError::Request(_)) if attempt < 2 => {
-                let delay_ms = 500_u64 * (1 << attempt);
-                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        match providers::fetch_source(source, http, github_token).await {
+            Err(ProviderError::Request(_)) if attempt < 2 => {
+                tokio::time::sleep(std::time::Duration::from_millis(500 * (1 << attempt))).await;
             }
             result => return result,
         }
     }
     unreachable!("每轮抓取都会返回结果")
-}
-
-pub async fn process_item(
-    state: &AppState,
-    source: &SourceRow,
-    item: IncomingItem,
-) -> Result<bool, String> {
-    validate_public_link(&item.url)?;
-    if item.title.trim().is_empty() || item.title.len() > 1000 || item.content.len() > 200_000 {
-        return Err("标题或正文超出允许范围".into());
-    }
-    let mut hasher = Sha256::new();
-    hasher.update(item.title.trim().as_bytes());
-    hasher.update(b"\n");
-    hasher.update(item.content.as_bytes());
-    let content_hash = format!("{:x}", hasher.finalize());
-    if sqlx::query("SELECT id FROM raw_items WHERE source_id = ? AND external_id = ?")
-        .bind(&source.id)
-        .bind(&item.external_id)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|_| "检查重复记录失败".to_owned())?
-        .is_some()
-    {
-        return Ok(false);
-    }
-    let duplicate = sqlx::query(
-        "SELECT id FROM raw_items WHERE content_hash = ? OR url = ? ORDER BY fetched_at LIMIT 1",
-    )
-    .bind(&content_hash)
-    .bind(&item.url)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|_| "检查重复内容失败".to_owned())?;
-    let raw_id = Uuid::new_v4().to_string();
-    let duplicate_of: Option<String> = duplicate.map(|row| row.get("id"));
-    sqlx::query("INSERT INTO raw_items(id, source_id, external_id, url, title, content, content_hash, duplicate_of) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-        .bind(&raw_id).bind(&source.id).bind(&item.external_id).bind(&item.url).bind(item.title.trim()).bind(&item.content).bind(&content_hash).bind(&duplicate_of)
-        .execute(&state.db).await.map_err(|_| "保存来源记录失败".to_owned())?;
-    if let Some(original_id) = duplicate_of {
-        let approved = sqlx::query(
-            "SELECT patch_id FROM review_queue WHERE raw_item_id = ? AND state = 'approved'",
-        )
-        .bind(original_id)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|_| "关联重复来源失败".to_owned())?;
-        if let Some(row) = approved {
-            let patch_id: Option<String> = row.get("patch_id");
-            if let Some(patch_id) = patch_id {
-                let _ = sqlx::query("INSERT OR IGNORE INTO patch_sources(patch_id, source_id, raw_item_id) VALUES (?, ?, ?)")
-                    .bind(patch_id).bind(&source.id).bind(&raw_id).execute(&state.db).await;
-            }
-        }
-        return Ok(false);
-    }
-
-    let (extraction, error) = match ai::extract(
-        &state.http,
-        &state.cfg,
-        &item.title,
-        &item.content,
-        &item.url,
-    )
-    .await
-    {
-        Ok(Some(data)) => (
-            serde_json::to_value(&data).unwrap_or_else(|_| json!({})),
-            None,
-        ),
-        Ok(None) => (
-            json!({}),
-            Some("AI 未配置，需人工填写结构化信息".to_owned()),
-        ),
-        Err(_) => (
-            json!({}),
-            Some("AI 请求失败或响应不符合 JSON Schema，需人工审核".to_owned()),
-        ),
-    };
-    let confidence = extraction
-        .get("confidence")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0)
-        .clamp(0.0, 1.0);
-    let review_id = Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO review_queue(id, raw_item_id, extraction_json, confidence, error) VALUES (?, ?, ?, ?, ?)")
-        .bind(&review_id).bind(raw_id).bind(extraction.to_string()).bind(confidence).bind(error)
-        .execute(&state.db).await.map_err(|_| "创建审核记录失败".to_owned())?;
-    let trusted_source = matches!(source.kind.as_str(), "github_releases" | "rss" | "atom");
-    if state.cfg.publish_mode == "automatic"
-        && trusted_source
-        && confidence >= 0.90
-        && crate::routes::auto_approve_review(state.clone(), review_id)
-            .await
-            .is_err()
-    {
-        tracing::warn!(source_id = %source.id, "自动审核已处理或 Telegram 发布需要人工重试");
-    }
-    Ok(true)
-}
-
-pub fn validate_public_link(value: &str) -> Result<Url, String> {
-    let url = Url::parse(value).map_err(|_| "链接格式无效".to_owned())?;
-    if !matches!(url.scheme(), "https" | "http")
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-    {
-        return Err("仅接受不含凭据的 HTTP 或 HTTPS 链接".into());
-    }
-    let authority = url
-        .as_str()
-        .split_once("://")
-        .map(|(_, rest)| rest.split('/').next().unwrap_or(""))
-        .unwrap_or("");
-    if authority.contains('@') {
-        return Err("链接不得包含登录凭据".into());
-    }
-    let host = url
-        .host_str()
-        .unwrap_or_default()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    let local_name = host == "localhost"
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-        || host == "home.arpa"
-        || host.ends_with(".home.arpa");
-    let private_address = host
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| !providers::is_public_ip(ip));
-    if local_name || private_address {
-        return Err("链接必须指向公开主机".into());
-    }
-    Ok(url)
-}
-
-pub fn extraction_from_value(value: Value) -> Option<Extraction> {
-    serde_json::from_value(value).ok()
 }
 
 #[cfg(test)]
@@ -265,5 +615,11 @@ mod tests {
             assert!(validate_public_link(url).is_err(), "accepted {url}");
         }
         assert!(validate_public_link("https://example.org/release").is_ok());
+    }
+
+    #[test]
+    fn content_hash_is_stable_and_title_sensitive() {
+        assert_eq!(content_hash("标题", "正文"), content_hash(" 标题 ", "正文"));
+        assert_ne!(content_hash("标题", "正文"), content_hash("标题", "正文2"));
     }
 }

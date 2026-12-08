@@ -1,21 +1,26 @@
 // SPDX-License-Identifier: MPL-2.0
 // License terms: https://www.mozilla.org/MPL/2.0/
 
-mod ai;
+mod agent;
 mod config;
 mod history;
+mod mcp;
 mod models;
+mod net;
 mod pipeline;
 mod providers;
 mod routes;
+mod skills;
 mod state;
+mod tools;
 mod vndb;
 mod worker;
 
 use config::{sqlite_options, Config};
+use skills::SkillCatalog;
 use sqlx::sqlite::SqlitePoolOptions;
-use state::AppState;
-use std::{net::SocketAddr, path::Path, time::Duration};
+use state::{AppState, Sandbox, SubmissionLimiter, TaskManager};
+use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
@@ -41,14 +46,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent("vn-patch-auto/0.1")
+        .no_proxy()
+        .user_agent("vn-patch-auto/0.2")
         .build()?;
+    let skills = SkillCatalog::from_dir(&cfg.skills_dir);
+    if skills.is_empty() {
+        tracing::warn!("skills 目录为空或不存在；Agent 将没有可加载的处理经验");
+    } else {
+        tracing::info!("已加载 {} 个技能索引", skills.summaries().len());
+    }
+    let sandbox = Arc::new(Sandbox::new(&cfg.sandbox_dir, cfg.nas_roots.clone())?);
+    let tasks = TaskManager::new(cfg.agent.max_parallel);
     let state = AppState {
         db: pool,
         http,
         cfg: cfg.clone(),
-        submissions: Default::default(),
+        submissions: SubmissionLimiter::default(),
+        tasks,
+        skills: Arc::new(skills),
+        sandbox,
     };
+    if !cfg.agent_ready() {
+        tracing::warn!(
+            "Agent 运行时尚未完整配置（runtime={}）；任务会以明确错误失败",
+            cfg.agent.runtime.as_str()
+        );
+    }
+    agent::engine::start(&state);
     worker::start(state.clone());
 
     let address = format!("{}:{}", cfg.host, cfg.port);
@@ -71,7 +95,7 @@ fn prepare_sqlite_parent(database_url: &str) -> Result<(), Box<dyn std::error::E
         if path != ":memory:" && path != "//:memory:" {
             if let Some(parent) = Path::new(path)
                 .parent()
-                .filter(|p| !p.as_os_str().is_empty())
+                .filter(|parent| !parent.as_os_str().is_empty())
             {
                 std::fs::create_dir_all(parent)?;
             }

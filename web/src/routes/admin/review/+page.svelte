@@ -17,20 +17,44 @@ License terms: https://www.mozilla.org/MPL/2.0/
   let busyId = $state<string | null>(null);
   let busyAction = $state<'approve' | 'reject' | null>(null);
   let feedback = $state<{ tone: 'success' | 'error'; message: string } | null>(null);
+  let corrections = $state<Record<string, string>>({});
 
   onMount(() => {
     resource.reload();
   });
 
+  function updateCorrection(itemId: string, event: Event): void {
+    const target = event.currentTarget as HTMLTextAreaElement | null;
+    corrections[itemId] = target?.value ?? '';
+  }
+
+  function parseCorrections(itemId: string): Record<string, unknown> | null {
+    const raw = (corrections[itemId] ?? '').trim();
+    if (!raw) return {};
+    try {
+      const value: unknown = JSON.parse(raw);
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        feedback = { tone: 'error', message: '结构化纠正必须是 JSON 对象。' };
+        return null;
+      }
+      return value as Record<string, unknown>;
+    } catch {
+      feedback = { tone: 'error', message: '结构化纠正不是合法 JSON。' };
+      return null;
+    }
+  }
+
   async function handleAction(itemId: string, action: 'approve' | 'reject'): Promise<void> {
+    const patch = parseCorrections(itemId);
+    if (patch === null) return;
     busyId = itemId;
     busyAction = action;
     feedback = null;
     try {
       if (action === 'approve') {
-        await approveReview(itemId);
+        await approveReview(itemId, patch);
       } else {
-        await rejectReview(itemId);
+        await rejectReview(itemId, patch);
       }
       feedback = {
         tone: 'success',
@@ -55,7 +79,7 @@ License terms: https://www.mozilla.org/MPL/2.0/
 <div class="stack">
   <header class="section-head">
     <h1>待审核队列</h1>
-    <span class="hint">{'接口：GET /api/review，POST /api/review/{id}/approve、/api/review/{id}/reject'}</span>
+    <span class="hint">Agent 提交的归档方案需要人工确认；通过后写入归档并生成 Telegram 发布预览。</span>
   </header>
 
   {#if feedback}
@@ -91,10 +115,29 @@ License terms: https://www.mozilla.org/MPL/2.0/
           {/if}
 
           <p class="meta muted small">
-            {#if item.source}来源：{item.source} · {/if}
+            {#if item.source}类型：{item.source} · {/if}
+            {#if item.confidence !== null}置信度：{item.confidence} · {/if}
+            {#if item.archiveCount !== null}归档文件：{item.archiveCount} 个 · {/if}
             {#if item.createdAt}提交时间：{item.createdAt}{/if}
             {#if !item.source && !item.createdAt}后端未返回该条目的来源与时间信息{/if}
           </p>
+
+          {#if item.taskId}
+            <p class="small"><a href={`/admin/agent/${encodeURIComponent(item.taskId)}`}>查看 Agent 任务详情、工具轨迹与完整方案 →</a></p>
+          {/if}
+
+          {#if item.actionable}
+            <label class="corrections">
+              结构化纠正（JSON，可选，例如 <code>{'{"project":{"canonical_name":"…"}}'}</code>）
+              <textarea
+                value={corrections[item.id] ?? ''}
+                oninput={(event) => updateCorrection(item.id, event)}
+                rows="3"
+                spellcheck="false"
+                placeholder={'{}'}
+              ></textarea>
+            </label>
+          {/if}
 
           <footer class="actions">
             {#if item.actionable}
@@ -148,6 +191,22 @@ License terms: https://www.mozilla.org/MPL/2.0/
   }
   .meta {
     word-break: break-word;
+  }
+  .corrections {
+    display: grid;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .corrections textarea {
+    width: 100%;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
   }
   .actions {
     display: flex;

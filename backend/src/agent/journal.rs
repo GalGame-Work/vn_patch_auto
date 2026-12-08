@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: MPL-2.0
+// License terms: https://www.mozilla.org/MPL/2.0/
+
+//! 任务审计日志。每个模型步骤、工具调用和策略决定都会持久化，
+//! 前端据此还原 Agent 的完整行动轨迹。
+
+use serde_json::{json, Value};
+use sqlx::SqlitePool;
+use uuid::Uuid;
+
+pub async fn append_event(
+    db: &SqlitePool,
+    task_id: &str,
+    kind: &str,
+    payload: &Value,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO agent_events(id,task_id,seq,kind,payload_json)
+         SELECT ?,?,COALESCE(MAX(seq),0)+1,?,? FROM agent_events WHERE task_id=?
+         RETURNING seq",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(task_id)
+    .bind(kind)
+    .bind(payload.to_string())
+    .bind(task_id)
+    .fetch_one(db)
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn record_tool_call(
+    db: &SqlitePool,
+    task_id: &str,
+    tool_name: &str,
+    arguments: &Value,
+    result: &Value,
+    ok: bool,
+    error_code: Option<&str>,
+    duration_ms: u64,
+    idempotency_key: Option<&str>,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO agent_tool_calls(id,task_id,seq,tool_name,arguments_json,result_json,status,error_code,duration_ms,idempotency_key)
+         SELECT ?,?,COALESCE(MAX(seq),0)+1,?,?,?,?,?,?,? FROM agent_tool_calls WHERE task_id=?
+         RETURNING seq",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(task_id)
+    .bind(tool_name)
+    .bind(arguments.to_string())
+    .bind(result.to_string())
+    .bind(if ok { "ok" } else { "error" })
+    .bind(error_code)
+    .bind(duration_ms as i64)
+    .bind(idempotency_key)
+    .bind(task_id)
+    .fetch_one(db)
+    .await
+}
+
+pub async fn model_step(
+    db: &SqlitePool,
+    task_id: &str,
+    content: Option<&str>,
+    tool_calls: &Value,
+    usage: &Value,
+) -> Result<(), sqlx::Error> {
+    let payload = json!({
+        "content": content,
+        "tool_calls": tool_calls,
+        "usage": usage,
+    });
+    append_event(db, task_id, "model", &payload).await?;
+    Ok(())
+}
+
+pub async fn set_step(db: &SqlitePool, task_id: &str, step: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE agent_tasks SET step=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",
+    )
+    .bind(step)
+    .bind(task_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}

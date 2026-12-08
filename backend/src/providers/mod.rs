@@ -45,16 +45,18 @@ pub trait SourceProvider: Send + Sync {
         &self,
         source: &SourceRow,
         http: &reqwest::Client,
+        github_token: Option<&str>,
     ) -> Result<Vec<IncomingItem>, ProviderError>;
 }
 
 pub async fn fetch_source(
     source: &SourceRow,
     http: &reqwest::Client,
+    github_token: Option<&str>,
 ) -> Result<Vec<IncomingItem>, ProviderError> {
     match source.kind.as_str() {
-        "github_releases" => GithubReleases.fetch(source, http).await,
-        "rss" | "atom" => FeedProvider.fetch(source, http).await,
+        "github_releases" => GithubReleases.fetch(source, http, github_token).await,
+        "rss" | "atom" => FeedProvider.fetch(source, http, github_token).await,
         // 网站抓取和 Telegram 频道读取需要站点专属协议或 MTProto 客户端，暂不伪装成通用实现。
         "website" | "telegram" => Err(ProviderError::Unsupported),
         "manual" | "community" => Ok(Vec::new()),
@@ -79,6 +81,7 @@ impl SourceProvider for GithubReleases {
         &self,
         source: &SourceRow,
         http: &reqwest::Client,
+        github_token: Option<&str>,
     ) -> Result<Vec<IncomingItem>, ProviderError> {
         let repo = source
             .config
@@ -107,10 +110,8 @@ impl SourceProvider for GithubReleases {
             .get(url)
             .header("User-Agent", "vn-patch-auto/0.1")
             .header("Accept", "application/vnd.github+json");
-        if let Ok(token) = std::env::var("GITHUB_TOKEN") {
-            if !token.trim().is_empty() {
-                request = request.bearer_auth(token);
-            }
+        if let Some(token) = github_token.filter(|token| !token.trim().is_empty()) {
+            request = request.bearer_auth(token);
         }
         let response = request.send().await?.error_for_status()?;
         let releases: Vec<GithubRelease> = response.json().await?;
@@ -148,6 +149,7 @@ impl SourceProvider for FeedProvider {
         &self,
         source: &SourceRow,
         _http: &reqwest::Client,
+        _github_token: Option<&str>,
     ) -> Result<Vec<IncomingItem>, ProviderError> {
         let feed_url = source
             .config

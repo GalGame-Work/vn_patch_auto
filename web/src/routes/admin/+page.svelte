@@ -51,9 +51,9 @@ License terms: https://www.mozilla.org/MPL/2.0/
 
   <section class="stats-grid" aria-label="统计概览">
     <StatCard
-      label="游戏总数"
+      label="作品总数"
       value={stats?.games ?? null}
-      hint={stats?.games === null ? '后端未提供该统计' : '来自 /api/stats'}
+      hint={stats?.games === null ? '后端未提供该统计' : '来自 /api/stats.works'}
     />
     <StatCard
       label="补丁总数"
@@ -72,6 +72,17 @@ License terms: https://www.mozilla.org/MPL/2.0/
       hint={sources.length === 0 ? '尚未配置任何数据源' : '来自 /api/sources'}
       tone={sources.length === 0 ? 'warn' : 'default'}
     />
+    <StatCard
+      label="运行中任务"
+      value={stats?.running ?? null}
+      hint={stats?.running === null ? '后端未提供该统计' : 'Agent 正在调用工具'}
+    />
+    <StatCard
+      label="等待审核"
+      value={stats?.waiting ?? null}
+      hint={stats?.waiting === null ? '后端未提供该统计' : '归档方案待人工处理'}
+      tone={stats && stats.waiting !== null && stats.waiting > 0 ? 'warn' : 'default'}
+    />
   </section>
 
   <section class="panel">
@@ -81,8 +92,8 @@ License terms: https://www.mozilla.org/MPL/2.0/
     </div>
     <div class="status-list">
       <div class="status-row">
-        <span class="status-label">AI 能力</span>
-        <span class="badge" class:badge-off={ai === 'missing'}>{aiLabel}</span>
+        <span class="status-label">Agent 运行时</span>
+        <span class="badge" class:badge-off={ai === 'missing'}>{stats?.runtime || aiLabel}</span>
       </div>
       <div class="status-row">
         <span class="status-label">数据源数量</span>
