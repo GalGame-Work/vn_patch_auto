@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: MPL-2.0
+# License terms: https://www.mozilla.org/MPL/2.0/
+
+services:
+  backend:
+    image: localhost/vn-patch-auto-backend:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      DATABASE_URL: sqlite:/data/vn_patch.db
+      HOST: 0.0.0.0
+      PORT: 8080
+      POLL_INTERVAL_MINUTES: ${POLL_INTERVAL_MINUTES:-10}
+      PUBLISH_MODE: ${PUBLISH_MODE:-manual}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?请在 .env 中设置至少 32 位 ADMIN_TOKEN}
+      AI_BASE_URL: ${AI_BASE_URL:-}
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_MODEL: ${AI_MODEL:-}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+    volumes:
+      - vn_patch_data:/data
+    restart: unless-stopped
+
+  web:
+    image: localhost/vn-patch-auto-web:local
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE: ${VITE_API_BASE:-}
+    environment:
+      HOST: 0.0.0.0
+      PORT: 3000
+      NODE_ENV: production
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+  proxy:
+    image: docker.io/library/caddy:2-alpine
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+      NO_PROXY: backend,web,localhost,127.0.0.1
+      no_proxy: backend,web,localhost,127.0.0.1
+    ports:
+      - "${HTTP_PORT:-8080}:80"
+      - "${HTTPS_PORT:-8443}:443"
+      - "${HTTPS_PORT:-8443}:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro,Z
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - web
+      - backend
+    restart: unless-stopped
+
+volumes:
+  vn_patch_data:
+  caddy_data:
+  caddy_config:

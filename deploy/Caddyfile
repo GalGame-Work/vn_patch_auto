@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MPL-2.0
+# License terms: https://www.mozilla.org/MPL/2.0/
+
+{$SITE_ADDRESS::80} {
+	encode zstd gzip
+
+	@api path /api/*
+	handle @api {
+		reverse_proxy backend:8080
+	}
+
+	handle {
+		reverse_proxy web:3000
+	}
+}

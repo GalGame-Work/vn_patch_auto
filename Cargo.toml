@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MPL-2.0
+# License terms: https://www.mozilla.org/MPL/2.0/
+
+[workspace]
+members = ["backend"]
+resolver = "2"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+panic = "abort"

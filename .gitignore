@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+/target/
+/web/node_modules/
+/web/.svelte-kit/
+/web/build/
+/web/.vite/
+.DS_Store
