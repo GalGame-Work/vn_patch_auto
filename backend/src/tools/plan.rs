@@ -1,0 +1,883 @@
+// SPDX-License-Identifier: MPL-2.0
+// License terms: https://www.mozilla.org/MPL/2.0/
+
+//! 发布文案组合与结构化归档方案提交。
+//!
+//! `plan.submit` 是 Agent 唯一允许的数据库写入边界：
+//! 先做确定性策略校验，再在一个事务中写入待审核的
+//! 作品 / 补丁项目 / 版本 / 归档 / 人工审核单。
+//! 模型自报的 confidence 只记录、不参与发布决策。
+
+use super::{artifacts::safe_entry_path, matching, new_id, opt_str, ToolOutcome};
+use crate::{
+    models::{ArchivePlan, ClassificationPlan},
+    net,
+    state::AppState,
+};
+use serde_json::{json, Value};
+use sqlx::{Row, Sqlite, Transaction};
+use std::path::Path;
+
+const ALLOWED_PATCH_TYPES: &[&str] = &["full_text", "interface", "partial", "integrated", "other"];
+const MAX_ARCHIVES: usize = 20;
+const MAX_EVIDENCE: usize = 50;
+
+pub async fn compose(args: &Value) -> ToolOutcome {
+    let work_title = match super::req_str(args, "work_title") {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    let source_url = match super::req_str(args, "source_url") {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    if let Err(error) = net::validate_public_link(&source_url) {
+        return ToolOutcome::fail("invalid_url", error);
+    }
+    let mut text = format!("<b>{}</b>", html_escape(&work_title));
+    if let Some(version) = opt_str(args, "version") {
+        text.push_str(&format!("\n版本：{}", html_escape(&version)));
+    }
+    if let Some(applies) = opt_str(args, "applies_to") {
+        text.push_str(&format!("\n适用版本：{}", html_escape(&applies)));
+    }
+    if let Some(group) = opt_str(args, "group_name") {
+        text.push_str(&format!("\n汉化组：{}", html_escape(&group)));
+    }
+    if let Some(patch_type) = opt_str(args, "patch_type") {
+        text.push_str(&format!("\n类型：{}", html_escape(&patch_type)));
+    }
+    if let Some(summary) = opt_str(args, "summary") {
+        text.push_str(&format!("\n\n{}", html_escape(&summary)));
+    }
+    let suffix = format!(
+        "\n\n<a href=\"{}\">原始发布地址</a>",
+        html_escape(&source_url)
+    );
+    let limited = telegram_limited(&text, &suffix, 4096);
+    ToolOutcome::ok(json!({
+        "text": limited,
+        "chars": limited.chars().count(),
+        "limit": 4096,
+        "sent": false,
+        "note": "这只是预览文本；实际发送必须经过人工审核和发布提交接口。",
+    }))
+}
+
+pub async fn submit(state: &AppState, task_id: &str, args: &Value) -> ToolOutcome {
+    match submit_inner(state, task_id, args).await {
+        Ok(value) => ToolOutcome::ok(value),
+        Err(outcome) => outcome,
+    }
+}
+
+async fn submit_inner(state: &AppState, task_id: &str, args: &Value) -> Result<Value, ToolOutcome> {
+    let mut plan: ArchivePlan = serde_json::from_value(args.clone()).map_err(|error| {
+        ToolOutcome::fail("invalid_arguments", format!("归档方案结构无效：{error}"))
+    })?;
+    normalize_plan(&mut plan);
+    validate_plan(&plan)?;
+
+    // 读取证据，既用于溯源，也参与确定性分类信号检查。
+    let mut evidence_content = String::new();
+    for evidence_id in plan.evidence_ids.iter().take(MAX_EVIDENCE) {
+        let row = sqlx::query("SELECT title,content,url FROM evidence WHERE id=?")
+            .bind(evidence_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|_| ToolOutcome::fail("db_error", "读取证据失败"))?
+            .ok_or_else(|| {
+                ToolOutcome::fail(
+                    "evidence_not_found",
+                    format!("证据 {evidence_id} 不存在；请先导入或检索来源记录"),
+                )
+            })?;
+        evidence_content.push_str(&row.get::<String, _>("title"));
+        evidence_content.push('\n');
+        evidence_content.push_str(&row.get::<String, _>("content"));
+        evidence_content.push('\n');
+    }
+    if plan.evidence_ids.is_empty() {
+        return Err(ToolOutcome::fail(
+            "evidence_required",
+            "至少需要一条证据记录来锚定来源；请先写入来源记录或使用 evidence.search 查找",
+        ));
+    }
+
+    let entries: Vec<String> =
+        plan.archives
+            .iter()
+            .flat_map(|archive| {
+                archive.entries.iter().filter_map(|entry| {
+                    entry.get("path").and_then(Value::as_str).map(str::to_owned)
+                })
+            })
+            .collect();
+    let signal_title = plan.project.canonical_name.clone();
+    let signal_text = format!(
+        "{}\n{}\n{}",
+        plan.project.summary.clone().unwrap_or_default(),
+        plan.notes.clone().unwrap_or_default(),
+        evidence_content
+    );
+    let (ai_signals, body_signals, trial_signals, suggested_type) =
+        matching::policy_signals(&signal_title, &signal_text, "", &entries);
+    if !ai_signals.is_empty() {
+        return Err(ToolOutcome::fail_details(
+            "policy_violation",
+            "来源文本显示这可能是纯 AI 翻译 / 机翻补丁，不符合 vn_patch 收录标准",
+            false,
+            json!({"signals": ai_signals, "suggested_patch_type": suggested_type}),
+        ));
+    }
+    if !body_signals.is_empty() {
+        return Err(ToolOutcome::fail_details(
+            "policy_violation",
+            "来源或归档条目显示可能包含游戏本体；补丁归档不得包含游戏本体",
+            false,
+            json!({"signals": body_signals}),
+        ));
+    }
+    if !trial_signals.is_empty() {
+        return Err(ToolOutcome::fail_details(
+            "policy_violation",
+            "来源显示可能是体验版 / 试玩版内容，不在收录范围",
+            false,
+            json!({"signals": trial_signals}),
+        ));
+    }
+
+    // 归档文件必须先落在沙箱内，并校验哈希；未提供哈希时以实际文件为准。
+    let mut verified_archives = Vec::new();
+    for archive in &plan.archives {
+        let path = state
+            .sandbox
+            .resolve_read(&archive.storage_path)
+            .map_err(|error| {
+                ToolOutcome::fail(
+                    "invalid_archive_path",
+                    format!("归档路径 {} 无效：{error}", archive.storage_path),
+                )
+            })?;
+        if !path.is_file() {
+            return Err(ToolOutcome::fail(
+                "invalid_archive_path",
+                format!("归档文件不存在：{}", archive.storage_path),
+            ));
+        }
+        let actual_hash = file_sha256(&path)
+            .map_err(|_| ToolOutcome::fail("archive_hash_failed", "无法计算归档文件 SHA-256"))?;
+        if let Some(expected) = &archive.sha256 {
+            if !expected.eq_ignore_ascii_case(&actual_hash) {
+                return Err(ToolOutcome::fail_details(
+                    "archive_hash_mismatch",
+                    "声明的 SHA-256 与实际文件不一致",
+                    false,
+                    json!({"expected": expected, "actual": actual_hash, "path": archive.storage_path}),
+                ));
+            }
+        }
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        verified_archives.push((
+            archive.file_name.clone(),
+            actual_hash,
+            size as i64,
+            archive.storage_path.clone(),
+            archive.manifest.clone(),
+            archive.entries.clone(),
+        ));
+    }
+    // 同一方案内的候选文件不得重复。
+    for left in 0..verified_archives.len() {
+        for right in (left + 1)..verified_archives.len() {
+            if verified_archives[left].1 == verified_archives[right].1 {
+                return Err(ToolOutcome::fail_details(
+                    "duplicate_archive",
+                    "同一方案中出现了内容相同的归档文件",
+                    false,
+                    json!({"sha256": verified_archives[left].1}),
+                ));
+            }
+        }
+    }
+
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|_| ToolOutcome::fail("db_error", "开始归档事务失败"))?;
+
+    let work_id = upsert_work(&mut tx, &plan).await?;
+    let release_id = match plan.version.release_vndb_id.as_deref() {
+        Some(release_vndb_id) => {
+            Some(upsert_release(&mut tx, &work_id, release_vndb_id, &plan).await?)
+        }
+        None => None,
+    };
+    let project_id = upsert_project(&mut tx, &work_id, &plan).await?;
+    let version_id = upsert_version(&mut tx, &project_id, release_id.as_deref(), &plan).await?;
+
+    let mut archive_ids = Vec::new();
+    for (file_name, sha256, size, storage_path, manifest, entries) in verified_archives {
+        let existing = sqlx::query(
+            "SELECT a.id,v.id AS version_id,v.project_id FROM archives a JOIN patch_versions v ON v.id=a.patch_version_id WHERE a.sha256=? LIMIT 1",
+        )
+        .bind(&sha256)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| ToolOutcome::fail("db_error", "检查重复归档失败"))?;
+        if let Some(row) = existing {
+            let existing_version: String = row.get("version_id");
+            let existing_project: String = row.get("project_id");
+            if existing_project == project_id && existing_version == version_id {
+                archive_ids.push(row.get::<String, _>("id"));
+                continue;
+            }
+            return Err(ToolOutcome::fail_details(
+                "duplicate_archive",
+                "该归档内容已经存在，不能重复归档为另一个补丁版本",
+                false,
+                json!({
+                    "sha256": sha256,
+                    "existing_archive_id": row.get::<String, _>("id"),
+                    "existing_project_id": existing_project,
+                    "existing_version_id": existing_version,
+                }),
+            ));
+        }
+        let archive_id = new_id();
+        sqlx::query(
+            "INSERT INTO archives(id,patch_version_id,sha256,size_bytes,file_name,storage_path,manifest_json,state)
+             VALUES (?,?,?,?,?,?,?,'pending_review')",
+        )
+        .bind(&archive_id)
+        .bind(&version_id)
+        .bind(&sha256)
+        .bind(size)
+        .bind(&file_name)
+        .bind(&storage_path)
+        .bind(manifest.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ToolOutcome::fail("db_error", "写入归档记录失败"))?;
+        for entry in entries.iter().take(5000) {
+            let Some(path) = entry.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            if !safe_entry_path(path) {
+                continue;
+            }
+            let kind = if entry
+                .get("is_dir")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                "directory"
+            } else if entry
+                .get("is_symlink")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                "symlink"
+            } else {
+                "file"
+            };
+            sqlx::query("INSERT INTO archive_files(id,archive_id,path,size_bytes,sha256,kind) VALUES (?,?,?,?,NULL,?)")
+                .bind(new_id())
+                .bind(&archive_id)
+                .bind(path)
+                .bind(entry.get("size").and_then(Value::as_i64).unwrap_or(0))
+                .bind(kind)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| ToolOutcome::fail("db_error", "写入归档文件清单失败"))?;
+        }
+        archive_ids.push(archive_id);
+    }
+
+    let plan_snapshot = json!({
+        "schema": "vn_patch_archive_plan/1",
+        "work_id": work_id,
+        "release_id": release_id,
+        "project_id": project_id,
+        "version_id": version_id,
+        "archive_ids": archive_ids,
+        "evidence_ids": plan.evidence_ids,
+        "planned_plan": args,
+        "normalized": plan,
+        "policy": {
+            "checked": true,
+            "auto_publish_eligible": false,
+            "model_confidence": plan.confidence,
+        },
+    });
+
+    let existing = sqlx::query("SELECT id,state FROM agent_reviews WHERE task_id=?")
+        .bind(task_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| ToolOutcome::fail("db_error", "查询审核单失败"))?;
+    let review_id = if let Some(row) = existing {
+        let state: String = row.get("state");
+        if state == "approved" {
+            return Err(ToolOutcome::fail(
+                "already_reviewed",
+                "该任务已经审核通过，不能再次提交方案；如需更新请创建新任务",
+            ));
+        }
+        let id: String = row.get("id");
+        sqlx::query(
+            "UPDATE agent_reviews SET plan_json=?,state='pending',decided_at=NULL WHERE id=?",
+        )
+        .bind(plan_snapshot.to_string())
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ToolOutcome::fail("db_error", "更新审核单失败"))?;
+        id
+    } else {
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO agent_reviews(id,task_id,state,plan_json) VALUES (?,?,'pending',?)",
+        )
+        .bind(&id)
+        .bind(task_id)
+        .bind(plan_snapshot.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ToolOutcome::fail("db_error", "创建审核单失败"))?;
+        id
+    };
+
+    let result = json!({
+        "status": "waiting_review",
+        "review_id": review_id,
+        "work_id": work_id,
+        "release_id": release_id,
+        "project_id": project_id,
+        "version_id": version_id,
+        "archive_ids": archive_ids,
+    });
+    sqlx::query(
+        "UPDATE agent_tasks SET state='waiting_review',result_json=?,error=NULL,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",
+    )
+    .bind(result.to_string())
+    .bind(task_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| ToolOutcome::fail("db_error", "更新任务状态失败"))?;
+
+    tx.commit()
+        .await
+        .map_err(|_| ToolOutcome::fail("db_error", "提交归档事务失败"))?;
+    Ok(result)
+}
+
+async fn upsert_work(
+    tx: &mut Transaction<'_, Sqlite>,
+    plan: &ArchivePlan,
+) -> Result<String, ToolOutcome> {
+    let mut work_id: Option<String> = None;
+    if let Some(vndb_id) = plan.work.vndb_id.as_deref() {
+        work_id = sqlx::query_scalar("SELECT id FROM works WHERE vndb_id=?")
+            .bind(vndb_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|_| ToolOutcome::fail("db_error", "查询作品失败"))?;
+    }
+    let names: Vec<&str> = [
+        plan.work.original_title.as_deref(),
+        plan.work.chinese_title.as_deref(),
+        plan.work.english_title.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|name| !name.trim().is_empty())
+    .collect();
+    for name in &names {
+        if work_id.is_some() {
+            break;
+        }
+        work_id = sqlx::query_scalar(
+            "SELECT id FROM works WHERE lower(original_title)=lower(?) OR lower(chinese_title)=lower(?) OR lower(english_title)=lower(?) LIMIT 1",
+        )
+        .bind(name).bind(name).bind(name)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|_| ToolOutcome::fail("db_error", "匹配作品失败"))?;
+    }
+    let aliases = merge_aliases(&plan.work.aliases, &names);
+    let aliases_json = serde_json::to_string(&aliases).unwrap_or_else(|_| "[]".into());
+    match work_id {
+        Some(id) => {
+            sqlx::query(
+                "UPDATE works SET original_title=COALESCE(?,original_title),chinese_title=COALESCE(?,chinese_title),
+                 english_title=COALESCE(?,english_title),developer=COALESCE(?,developer),release_date=COALESCE(?,release_date),
+                 cover_url=COALESCE(?,cover_url),vndb_id=COALESCE(?,vndb_id),aliases_json=?,
+                 updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",
+            )
+            .bind(&plan.work.original_title)
+            .bind(&plan.work.chinese_title)
+            .bind(&plan.work.english_title)
+            .bind(&plan.work.developer)
+            .bind(&plan.work.release_date)
+            .bind(&plan.work.cover_url)
+            .bind(&plan.work.vndb_id)
+            .bind(&aliases_json)
+            .bind(&id)
+            .execute(&mut **tx)
+            .await
+            .map_err(|_| ToolOutcome::fail("db_error", "更新作品失败"))?;
+            Ok(id)
+        }
+        None => {
+            let id = new_id();
+            sqlx::query(
+                "INSERT INTO works(id,original_title,chinese_title,english_title,developer,release_date,cover_url,vndb_id,aliases_json)
+                 VALUES (?,?,?,?,?,?,?,?,?)",
+            )
+            .bind(&id)
+            .bind(&plan.work.original_title)
+            .bind(&plan.work.chinese_title)
+            .bind(&plan.work.english_title)
+            .bind(&plan.work.developer)
+            .bind(&plan.work.release_date)
+            .bind(&plan.work.cover_url)
+            .bind(&plan.work.vndb_id)
+            .bind(&aliases_json)
+            .execute(&mut **tx)
+            .await
+            .map_err(|_| ToolOutcome::fail("db_error", "创建作品失败"))?;
+            Ok(id)
+        }
+    }
+}
+
+async fn upsert_release(
+    tx: &mut Transaction<'_, Sqlite>,
+    work_id: &str,
+    release_vndb_id: &str,
+    plan: &ArchivePlan,
+) -> Result<String, ToolOutcome> {
+    if let Some(id) = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM releases WHERE vndb_release_id=? AND work_id=?",
+    )
+    .bind(release_vndb_id)
+    .bind(work_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|_| ToolOutcome::fail("db_error", "查询发行版本失败"))?
+    {
+        return Ok(id);
+    }
+    let id = new_id();
+    sqlx::query(
+        "INSERT INTO releases(id,work_id,vndb_release_id,title,released,edition_kind) VALUES (?,?,?,?,?,'standard')",
+    )
+    .bind(&id)
+    .bind(work_id)
+    .bind(release_vndb_id)
+    .bind(&plan.version.applies_to)
+    .bind(&plan.work.release_date)
+    .execute(&mut **tx)
+    .await
+    .map_err(|_| ToolOutcome::fail("db_error", "创建发行版本失败"))?;
+    Ok(id)
+}
+
+async fn upsert_project(
+    tx: &mut Transaction<'_, Sqlite>,
+    work_id: &str,
+    plan: &ArchivePlan,
+) -> Result<String, ToolOutcome> {
+    let existing = sqlx::query("SELECT id,status FROM patch_projects WHERE lower(canonical_name)=lower(?) AND work_id=? LIMIT 1")
+        .bind(&plan.project.canonical_name)
+        .bind(work_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|_| ToolOutcome::fail("db_error", "查询补丁项目失败"))?;
+    if let Some(row) = existing {
+        let id: String = row.get("id");
+        let status: String = row.get("status");
+        let next_status = if matches!(status.as_str(), "approved" | "archived") {
+            status
+        } else {
+            "pending_review".to_owned()
+        };
+        sqlx::query(
+            "UPDATE patch_projects SET group_name=COALESCE(?,group_name),patch_type=COALESCE(?,patch_type),summary=COALESCE(?,summary),status=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",
+        )
+        .bind(&plan.project.group_name)
+        .bind(&plan.project.patch_type)
+        .bind(&plan.project.summary)
+        .bind(&next_status)
+        .bind(&id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|_| ToolOutcome::fail("db_error", "更新补丁项目失败"))?;
+        return Ok(id);
+    }
+    let id = new_id();
+    sqlx::query(
+        "INSERT INTO patch_projects(id,work_id,canonical_name,group_name,patch_type,status,summary)
+         VALUES (?,?,?,?,?,'pending_review',?)",
+    )
+    .bind(&id)
+    .bind(work_id)
+    .bind(&plan.project.canonical_name)
+    .bind(&plan.project.group_name)
+    .bind(&plan.project.patch_type)
+    .bind(&plan.project.summary)
+    .execute(&mut **tx)
+    .await
+    .map_err(|_| ToolOutcome::fail("db_error", "创建补丁项目失败"))?;
+    Ok(id)
+}
+
+async fn upsert_version(
+    tx: &mut Transaction<'_, Sqlite>,
+    project_id: &str,
+    release_id: Option<&str>,
+    plan: &ArchivePlan,
+) -> Result<String, ToolOutcome> {
+    if let Some(id) = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM patch_versions WHERE project_id=? AND content_hash=?",
+    )
+    .bind(project_id)
+    .bind(&plan.version.content_hash)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|_| ToolOutcome::fail("db_error", "查询补丁版本失败"))?
+    {
+        sqlx::query(
+            "UPDATE patch_versions SET version=COALESCE(?,version),applies_to=COALESCE(?,applies_to),release_id=COALESCE(?,release_id),source_url=? WHERE id=?",
+        )
+        .bind(&plan.version.version)
+        .bind(&plan.version.applies_to)
+        .bind(release_id)
+        .bind(&plan.version.source_url)
+        .bind(&id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|_| ToolOutcome::fail("db_error", "更新补丁版本失败"))?;
+        return Ok(id);
+    }
+    let id = new_id();
+    sqlx::query(
+        "INSERT INTO patch_versions(id,project_id,version,applies_to,release_id,source_url,content_hash,evidence_id)
+         VALUES (?,?,?,?,?,?,?,?)",
+    )
+    .bind(&id)
+    .bind(project_id)
+    .bind(&plan.version.version)
+    .bind(&plan.version.applies_to)
+    .bind(release_id)
+    .bind(&plan.version.source_url)
+    .bind(&plan.version.content_hash)
+    .bind(plan.evidence_ids.first())
+    .execute(&mut **tx)
+    .await
+    .map_err(|_| ToolOutcome::fail("db_error", "创建补丁版本失败"))?;
+    Ok(id)
+}
+
+fn normalize_plan(plan: &mut ArchivePlan) {
+    for value in [
+        &mut plan.work.original_title,
+        &mut plan.work.chinese_title,
+        &mut plan.work.english_title,
+        &mut plan.work.developer,
+        &mut plan.work.release_date,
+        &mut plan.work.cover_url,
+        &mut plan.work.vndb_id,
+    ] {
+        *value = value
+            .as_ref()
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty());
+    }
+    plan.project.canonical_name = plan.project.canonical_name.trim().to_owned();
+    plan.project.group_name = plan
+        .project
+        .group_name
+        .as_ref()
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty());
+    plan.project.patch_type = plan.project.patch_type.trim().to_ascii_lowercase();
+    plan.project.summary = plan
+        .project
+        .summary
+        .as_ref()
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty());
+    plan.version.source_url = plan.version.source_url.trim().to_owned();
+    plan.version.content_hash = plan.version.content_hash.trim().to_owned();
+    for archive in &mut plan.archives {
+        archive.file_name = archive.file_name.trim().to_owned();
+        archive.storage_path = archive.storage_path.trim().to_owned();
+        if let Some(hash) = &mut archive.sha256 {
+            *hash = hash.trim().to_ascii_lowercase();
+        }
+    }
+    plan.evidence_ids.retain(|id| !id.trim().is_empty());
+    plan.evidence_ids.sort();
+    plan.evidence_ids.dedup();
+}
+
+fn validate_plan(plan: &ArchivePlan) -> Result<(), ToolOutcome> {
+    let classification: &ClassificationPlan = &plan.classification;
+    if !classification.is_patch {
+        return Err(ToolOutcome::fail(
+            "policy_violation",
+            "方案声明这不是补丁，未通过收录范围检查",
+        ));
+    }
+    if !classification.excludes_game_body
+        || !classification.excludes_trial
+        || !classification.excludes_ai_only
+    {
+        return Err(ToolOutcome::fail(
+            "policy_violation",
+            "方案必须明确排除游戏本体、体验版和纯 AI 翻译补丁；未声明则不得归档",
+        ));
+    }
+    if !ALLOWED_PATCH_TYPES.contains(&plan.project.patch_type.as_str()) {
+        return Err(ToolOutcome::fail_details(
+            "invalid_patch_type",
+            "patch_type 不在允许范围内",
+            false,
+            json!({"allowed": ALLOWED_PATCH_TYPES}),
+        ));
+    }
+    if plan.project.canonical_name.is_empty() {
+        return Err(ToolOutcome::fail("invalid_arguments", "补丁项目名不能为空"));
+    }
+    if plan.project.canonical_name.chars().count() > 200
+        || plan
+            .project
+            .summary
+            .as_deref()
+            .is_some_and(|text| text.chars().count() > 4000)
+        || plan
+            .project
+            .group_name
+            .as_deref()
+            .is_some_and(|text| text.chars().count() > 120)
+    {
+        return Err(ToolOutcome::fail(
+            "invalid_arguments",
+            "项目名、汉化组或摘要超出长度限制",
+        ));
+    }
+    if let Some(vndb_id) = &plan.work.vndb_id {
+        if !crate::vndb::valid_id(vndb_id) {
+            return Err(ToolOutcome::fail(
+                "invalid_vndb_id",
+                "VNDB 作品 ID 必须形如 v17",
+            ));
+        }
+    }
+    if let Some(cover_url) = &plan.work.cover_url {
+        net::validate_public_link(cover_url)
+            .map_err(|error| ToolOutcome::fail("invalid_url", format!("封面链接无效：{error}")))?;
+    }
+    if plan.work.original_title.is_none()
+        && plan.work.chinese_title.is_none()
+        && plan.work.english_title.is_none()
+    {
+        return Err(ToolOutcome::fail(
+            "invalid_arguments",
+            "作品至少需要一个原文名、中文名或英文名",
+        ));
+    }
+    net::validate_public_link(&plan.version.source_url)
+        .map_err(|error| ToolOutcome::fail("invalid_url", format!("来源链接无效：{error}")))?;
+    if plan.version.content_hash.is_empty() || plan.version.content_hash.len() > 128 {
+        return Err(ToolOutcome::fail(
+            "invalid_arguments",
+            "content_hash 长度必须在 1..=128 之间",
+        ));
+    }
+    if plan
+        .version
+        .version
+        .as_deref()
+        .is_some_and(|v| v.chars().count() > 80)
+        || plan
+            .version
+            .applies_to
+            .as_deref()
+            .is_some_and(|v| v.chars().count() > 200)
+    {
+        return Err(ToolOutcome::fail(
+            "invalid_arguments",
+            "版本号或适用版本过长",
+        ));
+    }
+    if let Some(release_id) = &plan.version.release_vndb_id {
+        if !release_id.starts_with('r') || !release_id[1..].chars().all(|c| c.is_ascii_digit()) {
+            return Err(ToolOutcome::fail(
+                "invalid_vndb_id",
+                "VNDB 发行版本 ID 必须形如 r12345",
+            ));
+        }
+    }
+    if plan.archives.len() > MAX_ARCHIVES {
+        return Err(ToolOutcome::fail(
+            "too_many_archives",
+            format!("单个方案最多 {MAX_ARCHIVES} 个归档文件"),
+        ));
+    }
+    for archive in &plan.archives {
+        if archive.file_name.is_empty() || archive.file_name.chars().count() > 200 {
+            return Err(ToolOutcome::fail("invalid_arguments", "归档文件名无效"));
+        }
+        if archive.storage_path.is_empty() || archive.storage_path.starts_with('/') {
+            return Err(ToolOutcome::fail(
+                "invalid_archive_path",
+                "归档 storage_path 必须是沙箱内相对路径",
+            ));
+        }
+        if archive
+            .sha256
+            .as_ref()
+            .is_some_and(|hash| !super::is_sha256_hex(hash))
+        {
+            return Err(ToolOutcome::fail(
+                "invalid_arguments",
+                "归档 sha256 必须是 64 位十六进制",
+            ));
+        }
+        for entry in &archive.entries {
+            if let Some(path) = entry.get("path").and_then(Value::as_str) {
+                if !safe_entry_path(path) {
+                    return Err(ToolOutcome::fail_details(
+                        "unsafe_archive_entry",
+                        "归档条目包含不安全路径",
+                        false,
+                        json!({"entry": path}),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn merge_aliases(provided: &[String], names: &[&str]) -> Vec<String> {
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for alias in provided
+        .iter()
+        .map(String::as_str)
+        .chain(names.iter().copied())
+    {
+        let trimmed = alias.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let normalized = crate::vndb::normalize(trimmed);
+        if normalized.is_empty() || seen.contains(&normalized) {
+            continue;
+        }
+        seen.push(normalized);
+        out.push(trimmed.to_owned());
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    out
+}
+
+fn file_sha256(path: &Path) -> Result<String, std::io::Error> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn html_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn telegram_limited(body: &str, suffix: &str, limit: usize) -> String {
+    let suffix_len = suffix.chars().count();
+    if suffix_len >= limit {
+        return body.chars().take(limit).collect();
+    }
+    if body.chars().count() + suffix_len <= limit {
+        return format!("{body}{suffix}");
+    }
+    let budget = limit - suffix_len;
+    let mut head: String = body.chars().take(budget).collect();
+    if let Some(index) = head.rfind(char::is_whitespace) {
+        if !head[..index].trim().is_empty() {
+            head.truncate(index);
+        }
+    }
+    if let Some(index) = head.rfind('<') {
+        if !head[index..].contains('>') {
+            head.truncate(index);
+        }
+    }
+    if let Some(index) = head.rfind('&') {
+        if !head[index..].contains(';') {
+            head.truncate(index);
+        }
+    }
+    head.push_str(suffix);
+    head
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn compose_generates_preview_without_sending() {
+        let outcome = compose(&json!({
+            "work_title": "示例作品",
+            "version": "1.0",
+            "source_url": "https://example.org/patch",
+            "summary": "<不能注入>"
+        }))
+        .await;
+        assert!(outcome.ok);
+        assert_eq!(outcome.data["sent"], false);
+        let text = outcome.data["text"].as_str().unwrap();
+        assert!(text.contains("&lt;不能注入&gt;"));
+        assert!(text.chars().count() <= 4096);
+    }
+
+    #[test]
+    fn validation_rejects_missing_exclusions() {
+        let mut plan: ArchivePlan = serde_json::from_value(json!({
+            "evidence_ids": ["e1"],
+            "work": {"original_title": "作品"},
+            "project": {"canonical_name": "作品汉化", "patch_type": "full_text"},
+            "version": {"source_url": "https://example.org/p", "content_hash": "abc"},
+            "classification": {
+                "is_patch": true,
+                "excludes_game_body": true,
+                "excludes_trial": true,
+                "excludes_ai_only": false
+            }
+        }))
+        .unwrap();
+        normalize_plan(&mut plan);
+        assert!(validate_plan(&plan).is_err());
+    }
+}

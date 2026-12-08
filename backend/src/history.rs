@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 // License terms: https://www.mozilla.org/MPL/2.0/
 
-use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use uuid::Uuid;
+//! Telegram Desktop 导出导入。
+//!
+//! 导入只写入证据、历史补丁项目/版本与“已发布”记录，用于去重与历史检索；
+//! **绝不重新发送 Telegram 消息**。每条消息按外部 ID 幂等，重复导入只跳过。
 
-use crate::{pipeline::validate_public_link, state::AppState};
+use crate::{pipeline, state::AppState};
+use serde_json::{json, Value};
+use uuid::Uuid;
 
 pub struct ImportResult {
     pub imported: usize,
@@ -33,11 +36,15 @@ pub async fn import_telegram_export(
         return Err("单次最多导入 5000 条消息".into());
     }
     let channel = format!("@{handle}");
-    let source_id = format!("telegram-import-{}", handle.to_ascii_lowercase());
-    sqlx::query("INSERT OR IGNORE INTO sources(id,name,kind,config_json,enabled) VALUES (?,?, 'telegram', ?, 0)")
-        .bind(&source_id).bind(format!("Telegram 历史记录 {channel}"))
-        .bind(json!({"channel":channel,"import_only":true}).to_string())
-        .execute(&state.db).await.map_err(|_| "创建历史来源失败".to_owned())?;
+    let source_id = pipeline::ensure_source(
+        state,
+        Some(&format!("telegram-import-{}", handle.to_ascii_lowercase())),
+        &format!("Telegram 历史记录 {channel}"),
+        "telegram",
+        &json!({"channel": channel, "import_only": true}),
+        false,
+    )
+    .await?;
 
     let mut result = ImportResult {
         imported: 0,
@@ -66,81 +73,83 @@ pub async fn import_telegram_export(
         let source_url = exported_links(message)
             .into_iter()
             .find(|url| {
-                validate_public_link(url).is_ok()
+                pipeline::validate_public_link(url).is_ok()
                     && !url.starts_with(&format!("https://t.me/{handle}/"))
             })
             .unwrap_or_else(|| post_url.clone());
-        let mut hasher = Sha256::new();
-        hasher.update(title.as_bytes());
-        hasher.update(b"\n");
-        hasher.update(text.as_bytes());
-        let content_hash = format!("{:x}", hasher.finalize());
-        let raw_id = Uuid::new_v4().to_string();
         let date = message
             .get("date")
             .and_then(Value::as_str)
-            .filter(|date| !date.is_empty());
+            .filter(|date| !date.is_empty())
+            .map(str::to_owned);
         let is_photo = message.get("photo").is_some()
             || message.get("media_type").and_then(Value::as_str) == Some("photo");
+
+        let ingested = match pipeline::ingest_evidence(
+            state,
+            &source_id,
+            &message_id.to_string(),
+            &post_url,
+            &title,
+            &text,
+        )
+        .await
+        {
+            Ok(ingested) => ingested,
+            Err(_) => {
+                result.skipped += 1;
+                continue;
+            }
+        };
+        if !ingested.inserted {
+            result.skipped += 1;
+            continue;
+        }
 
         let mut tx = state
             .db
             .begin()
             .await
             .map_err(|_| "开始导入事务失败".to_owned())?;
-        let existing_raw =
-            sqlx::query("SELECT id FROM raw_items WHERE source_id=? AND external_id=?")
-                .bind(&source_id)
-                .bind(message_id.to_string())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|_| "检查重复历史消息失败".to_owned())?;
-        if existing_raw.is_some() {
-            result.skipped += 1;
-            tx.rollback().await.ok();
-            continue;
-        }
-        sqlx::query("INSERT INTO raw_items(id,source_id,external_id,url,title,content,content_hash) VALUES (?,?,?,?,?,?,?)")
-            .bind(&raw_id).bind(&source_id).bind(message_id.to_string()).bind(&post_url).bind(&title).bind(&text).bind(&content_hash)
-            .execute(&mut *tx).await.map_err(|_| "保存历史消息失败".to_owned())?;
-        let existing_patch: Option<String> =
-            sqlx::query_scalar("SELECT id FROM patches WHERE source_url=?")
-                .bind(&source_url)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|_| "检查已有补丁失败".to_owned())?;
-        let patch_id = existing_patch.unwrap_or_else(|| Uuid::new_v4().to_string());
-        if sqlx::query("SELECT 1 FROM patches WHERE id=?")
-            .bind(&patch_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|_| "检查已有补丁失败".to_owned())?
-            .is_some()
-        {
-            sqlx::query("UPDATE patches SET title=?,summary=COALESCE(?,summary),status='published',published_at=COALESCE(?,published_at),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?")
-                .bind(&title).bind(nonempty(&text)).bind(date).bind(&patch_id).execute(&mut *tx).await
-                .map_err(|_| "更新历史补丁失败".to_owned())?;
-        } else {
-            sqlx::query("INSERT INTO patches(id,title,summary,source_url,status,published_at) VALUES (?,?,?,?,'published',COALESCE(?,strftime('%Y-%m-%dT%H:%M:%fZ','now')))")
-                .bind(&patch_id).bind(&title).bind(nonempty(&text)).bind(&source_url).bind(date)
-                .execute(&mut *tx).await.map_err(|_| "创建历史补丁失败".to_owned())?;
-        }
-        sqlx::query("INSERT OR IGNORE INTO patch_versions(id,patch_id,source_url,content_hash,raw_item_id) VALUES (?,?,?,?,?)")
-            .bind(Uuid::new_v4().to_string()).bind(&patch_id).bind(&source_url).bind(&content_hash).bind(&raw_id)
-            .execute(&mut *tx).await.map_err(|_| "保存历史版本失败".to_owned())?;
+        let project_id = Uuid::new_v4().to_string();
         sqlx::query(
-            "INSERT OR IGNORE INTO patch_sources(patch_id,source_id,raw_item_id) VALUES (?,?,?)",
+            "INSERT INTO patch_projects(id,canonical_name,status,summary) VALUES (?,?,'archived',?)",
         )
-        .bind(&patch_id)
-        .bind(&source_id)
-        .bind(&raw_id)
+        .bind(&project_id)
+        .bind(&title)
+        .bind(nonempty(&text))
         .execute(&mut *tx)
         .await
-        .map_err(|_| "关联历史来源失败".to_owned())?;
-        let record = json!({"imported":true,"has_photo":is_photo});
-        sqlx::query("INSERT INTO publish_records(id,patch_id,chat_id,message_id,response_json,is_imported,published_at) VALUES (?,?,?,?,?,1,COALESCE(?,strftime('%Y-%m-%dT%H:%M:%fZ','now')))")
-            .bind(Uuid::new_v4().to_string()).bind(&patch_id).bind(&channel).bind(message_id).bind(record.to_string()).bind(date)
-            .execute(&mut *tx).await.map_err(|_| "保存历史频道关联失败".to_owned())?;
+        .map_err(|_| "创建历史补丁项目失败".to_owned())?;
+        let version_id = Uuid::new_v4().to_string();
+        let hash = pipeline::content_hash(&title, &text);
+        sqlx::query(
+            "INSERT INTO patch_versions(id,project_id,version,source_url,content_hash,evidence_id)
+             VALUES (?,?,NULL,?,?,?)",
+        )
+        .bind(&version_id)
+        .bind(&project_id)
+        .bind(&source_url)
+        .bind(&hash)
+        .bind(&ingested.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| "保存历史补丁版本失败".to_owned())?;
+        let record = json!({"imported": true, "has_photo": is_photo});
+        sqlx::query(
+            "INSERT INTO telegram_publications(id,patch_version_id,chat_id,message_id,preview_text,state,response_json,published_at)
+             VALUES (?,?,?,?,?,'published',?,COALESCE(?,strftime('%Y-%m-%dT%H:%M:%fZ','now')))",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(&version_id)
+        .bind(&channel)
+        .bind(message_id)
+        .bind(&title)
+        .bind(record.to_string())
+        .bind(date.as_deref())
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| "保存历史发布记录失败".to_owned())?;
         tx.commit()
             .await
             .map_err(|_| "提交历史导入事务失败".to_owned())?;
@@ -210,4 +219,26 @@ fn exported_links(message: &Value) -> Vec<String> {
 
 fn nonempty(text: &str) -> Option<&str> {
     (!text.trim().is_empty()).then_some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exported_text_and_links_are_extracted() {
+        let message = json!({
+            "text": [
+                {"type": "link", "text": "https://example.org/patch"},
+                "附言"
+            ],
+            "text_entities": [{"type": "link", "text": "https://example.org/patch"}]
+        });
+        let text = exported_text(message.get("text").unwrap());
+        assert!(text.contains("https://example.org/patch"));
+        assert!(text.contains("附言"));
+        assert!(exported_links(&message)
+            .iter()
+            .any(|url| url == "https://example.org/patch"));
+    }
 }

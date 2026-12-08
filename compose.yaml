@@ -7,6 +7,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+    env_file:
+      - path: .env
+        required: false
     environment:
       DATABASE_URL: sqlite:/data/vn_patch.db
       HOST: 0.0.0.0
@@ -20,6 +23,20 @@ services:
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      AGENT_RUNTIME: ${AGENT_RUNTIME:-native}
+      AGENT_BASE_URL: ${AGENT_BASE_URL:-}
+      AGENT_API_KEY: ${AGENT_API_KEY:-}
+      AGENT_MODEL: ${AGENT_MODEL:-}
+      AGENT_MCP_TOKEN: ${AGENT_MCP_TOKEN:-}
+      AGENT_AUTO_PUBLISH: ${AGENT_AUTO_PUBLISH:-false}
+      AGENT_SANDBOX_DIR: /data/sandbox
+      AGENT_SKILLS_DIR: /app/skills
+      OPENCODE_SERVER_URL: ${OPENCODE_SERVER_URL:-http://127.0.0.1:4096}
+      OPENCODE_PORT: ${OPENCODE_PORT:-4096}
+      OPENCODE_AUTOSTART: ${OPENCODE_AUTOSTART:-true}
+      OPENCODE_PASSWORD: ${OPENCODE_PASSWORD:-}
+      OPENCODE_AGENT: ${OPENCODE_AGENT:-vn-patch}
+      OPENCODE_MODEL: ${OPENCODE_MODEL:-}
     volumes:
       - vn_patch_data:/data
     restart: unless-stopped

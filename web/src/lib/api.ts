@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // License terms: https://www.mozilla.org/MPL/2.0/
 
-import type { Json, SourceCreatePayload, SubmissionPayload } from './types';
+import type { Json, SourceCreatePayload, SubmissionPayload, TaskCreatePayload } from './types';
 import { getAdminToken } from './adminAuth.svelte';
 
 /**
@@ -154,15 +154,23 @@ export const submitPatch = (payload: SubmissionPayload) =>
 
 export const getStats = () => apiRequest<unknown>('/api/stats', { admin: true });
 
-export const getReviewQueue = () => apiRequest<unknown>('/api/review', { admin: true });
+export const getReviewQueue = () => apiRequest<unknown>('/api/reviews', { admin: true });
 
 export const getSources = () => apiRequest<unknown>('/api/sources', { admin: true });
 
-export const approveReview = (id: string) =>
-  apiRequest<unknown>(`/api/review/${encodeURIComponent(id)}/approve`, { method: 'POST', admin: true });
+export const approveReview = (id: string, corrections?: Json, instructions?: string) =>
+  apiRequest<unknown>(`/api/reviews/${encodeURIComponent(id)}/approve`, {
+    method: 'POST',
+    admin: true,
+    body: { corrections: corrections ?? {}, instructions }
+  });
 
-export const rejectReview = (id: string) =>
-  apiRequest<unknown>(`/api/review/${encodeURIComponent(id)}/reject`, { method: 'POST', admin: true });
+export const rejectReview = (id: string, corrections?: Json, instructions?: string) =>
+  apiRequest<unknown>(`/api/reviews/${encodeURIComponent(id)}/reject`, {
+    method: 'POST',
+    admin: true,
+    body: { corrections: corrections ?? {}, instructions }
+  });
 
 export const createSource = (payload: SourceCreatePayload) =>
   apiRequest<unknown>('/api/sources', { method: 'POST', body: payload, admin: true });
@@ -171,10 +179,55 @@ export const createSource = (payload: SourceCreatePayload) =>
 export const getJobs = () => apiRequest<unknown>('/api/jobs', { admin: true });
 
 export const publishItem = (id: string) =>
-  apiRequest<{ published: boolean; updated_existing: boolean; message_id: number }>(
+  apiRequest<{ published: boolean; updated_existing?: boolean; message_id: number }>(
     `/api/publish/${encodeURIComponent(id)}`,
     { method: 'POST', admin: true }
   );
+
+// ---- Agent 工作台 ----
+
+export const getTasks = (state = '') =>
+  apiRequest<unknown>('/api/tasks', { admin: true, query: { state, limit: 200 } });
+
+export const getTask = (id: string) =>
+  apiRequest<unknown>(`/api/tasks/${encodeURIComponent(id)}`, { admin: true });
+
+export const createTask = (payload: TaskCreatePayload) =>
+  apiRequest<unknown>('/api/tasks', { method: 'POST', body: payload, admin: true });
+
+export const taskAction = (id: string, action: 'pause' | 'resume' | 'cancel' | 'rerun') =>
+  apiRequest<unknown>(`/api/tasks/${encodeURIComponent(id)}/${action}`, {
+    method: 'POST',
+    admin: true
+  });
+
+export const addTaskInstruction = (id: string, instruction: string) =>
+  apiRequest<unknown>(`/api/tasks/${encodeURIComponent(id)}/instructions`, {
+    method: 'POST',
+    body: { instruction },
+    admin: true
+  });
+
+export const getReviewDetail = (id: string) =>
+  apiRequest<unknown>(`/api/reviews/${encodeURIComponent(id)}`, { admin: true });
+
+export const getPublications = () =>
+  apiRequest<unknown>('/api/publications', { admin: true, query: { limit: 200 } });
+
+export const publishPublication = (id: string) =>
+  apiRequest<unknown>(`/api/publications/${encodeURIComponent(id)}/publish`, {
+    method: 'POST',
+    admin: true
+  });
+
+export const getSkills = () => apiRequest<unknown>('/api/skills', { admin: true });
+
+export const getTools = () => apiRequest<unknown>('/api/tools', { admin: true });
+
+export const getAgentConfig = () => apiRequest<unknown>('/api/agent/config', { admin: true });
+
+export const getEvidence = (query: { q?: string; source_kind?: string; limit?: number } = {}) =>
+  apiRequest<unknown>('/api/evidence', { admin: true, query });
 
 export const importTelegramHistory = (payload: { channel: string; export: unknown }) =>
   apiRequest<{ imported: number; skipped: number; published_to_channel: false }>(
