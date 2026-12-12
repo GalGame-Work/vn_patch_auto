@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // License terms: https://www.mozilla.org/MPL/2.0/
 
-import type { GameItem, Json, PatchItem, ReviewItem, SourceItem, StatsSummary } from './types';
+import type { GameItem, Json, PatchItem, PublicationItem, ReviewItem, SourceItem, StatsSummary, TaskItem } from './types';
 
 /**
  * 后端接口的字段命名尚未最终确定，这里做「宽松解析」：
@@ -148,11 +148,14 @@ export function normalizeReview(raw: unknown, index: number): ReviewItem {
 
   return {
     id,
-    title: str(record, 'title', 'name', 'subject') || `未命名提交 #${index + 1}`,
+    taskId: str(record, 'task_id', 'taskId'),
+    title: str(record, 'title', 'name', 'subject', 'goal') || `未命名审核单 #${index + 1}`,
     url: str(record, 'url', 'link', 'source_url', 'download_url'),
-    body: str(record, 'body', 'content', 'text', 'description', 'comment', 'note'),
-    source: str(record, 'source', 'source_name', 'site', 'from'),
+    body: str(record, 'summary', 'body', 'content', 'text', 'description', 'comment', 'note'),
+    source: str(record, 'kind', 'source', 'source_name', 'site', 'from'),
     status,
+    confidence: num(record, 'confidence'),
+    archiveCount: num(record, 'archive_count'),
     createdAt: str(record, 'created_at', 'submitted_at', 'updated_at', 'time', 'date'),
     actionable: Boolean(id)
   };
@@ -190,15 +193,51 @@ export function normalizeStats(payload: unknown): StatsSummary {
     num(top, 'total_sources', 'sources_count', 'source_count');
 
   return {
-    games: num(rec, 'total_games', 'game_count', 'games_count', 'games', 'totalGames') ?? num(top, 'total_games', 'game_count'),
-    patches: num(rec, 'total_patches', 'patch_count', 'patches_count', 'patches', 'totalPatches') ?? num(top, 'total_patches', 'patch_count'),
+    games: num(rec, 'works', 'total_games', 'game_count', 'games_count', 'games', 'totalGames') ?? num(top, 'works', 'total_games', 'game_count'),
+    patches: num(rec, 'patches', 'total_patches', 'patch_count', 'patches_count', 'totalPatches') ?? num(top, 'patches', 'total_patches', 'patch_count'),
     pending:
       num(rec, 'pending_review', 'pending_count', 'pending', 'awaiting_review', 'todo', 'review_pending') ??
       num(top, 'pending_review', 'pending_count', 'pending'),
-    sources: sourcesCount,
-    aiEnabled: bool(rec, 'ai_enabled', 'aiEnabled', 'ai_ready', 'ai_available'),
-    aiConfigured: bool(rec, 'ai_configured', 'aiConfigured', 'ai_set', 'has_ai'),
+    sources: sourcesCount ?? num(rec, 'active_sources'),
+    running: num(rec, 'tasks_running', 'running') ?? num(top, 'tasks_running'),
+    waiting: num(rec, 'tasks_waiting_review', 'waiting') ?? num(top, 'tasks_waiting_review'),
+    aiEnabled: bool(rec, 'agent_configured', 'ai_enabled', 'aiEnabled', 'ai_ready', 'ai_available'),
+    aiConfigured: bool(rec, 'agent_configured', 'ai_configured', 'aiConfigured', 'ai_set', 'has_ai'),
+    runtime: str(rec, 'runtime') || str(top, 'runtime'),
     updatedAt: str(rec, 'updated_at', 'generated_at', 'last_updated', 'time') || str(top, 'updated_at', 'generated_at')
+  };
+}
+
+export function normalizeTask(raw: unknown, index: number): TaskItem {
+  const record = asRecord(raw);
+  const usage = asRecord(record.usage);
+  return {
+    id: str(record, 'id', 'task_id') || `task-${index + 1}`,
+    kind: str(record, 'kind'),
+    goal: str(record, 'goal', 'title') || '未命名任务',
+    trigger: str(record, 'trigger'),
+    state: str(record, 'state') || 'unknown',
+    runtime: str(record, 'runtime'),
+    model: str(record, 'model'),
+    step: num(record, 'step'),
+    error: str(record, 'error'),
+    reviewId: str(record, 'review_id'),
+    createdAt: str(record, 'created_at'),
+    updatedAt: str(record, 'updated_at'),
+    usage
+  };
+}
+
+export function normalizePublication(raw: unknown, index: number): PublicationItem {
+  const record = asRecord(raw);
+  return {
+    id: str(record, 'id') || `publication-${index + 1}`,
+    state: str(record, 'state'),
+    text: str(record, 'text', 'preview_text'),
+    publishedAt: str(record, 'published_at'),
+    messageId: str(record, 'message_id'),
+    workTitle: str(record, 'work_title'),
+    projectName: str(record, 'project_name', 'canonical_name')
   };
 }
 

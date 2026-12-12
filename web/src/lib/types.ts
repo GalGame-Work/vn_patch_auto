@@ -31,11 +31,14 @@ export interface PatchItem {
 /** 待审核队列条目（已归一化）。 */
 export interface ReviewItem {
   id: string;
+  taskId: string;
   title: string;
   url: string;
   body: string;
   source: string;
   status: string;
+  confidence: number | null;
+  archiveCount: number | null;
   createdAt: string;
   /** 后端未返回 id 时为 false，此时不允许调用审核接口。 */
   actionable: boolean;
@@ -60,8 +63,11 @@ export interface StatsSummary {
   patches: number | null;
   pending: number | null;
   sources: number | null;
+  running: number | null;
+  waiting: number | null;
   aiEnabled: boolean | null;
   aiConfigured: boolean | null;
+  runtime: string;
   updatedAt: string;
 }
 
@@ -78,4 +84,56 @@ export interface SourceCreatePayload {
   kind: string;
   config: Record<string, string>;
   enabled: boolean;
+}
+
+/** Agent 任务列表条目。 */
+export interface TaskItem {
+  id: string;
+  kind: string;
+  goal: string;
+  trigger: string;
+  state: string;
+  runtime: string;
+  model: string;
+  step: number | null;
+  error: string;
+  reviewId: string;
+  createdAt: string;
+  updatedAt: string;
+  usage: Json;
+}
+
+/** Agent 任务详情。 */
+export interface TaskDetail {
+  task: Json;
+  events: Json[];
+  /** 后端字段名为 tool_calls，保持原样。 */
+  tool_calls: Json[];
+  review: Json | null;
+  publications: Json[];
+}
+
+/** 发布记录条目。 */
+export interface PublicationItem {
+  id: string;
+  state: string;
+  text: string;
+  publishedAt: string;
+  messageId: string;
+  workTitle: string;
+  projectName: string;
+}
+
+/** 创建任务请求体。 */
+export interface TaskCreatePayload {
+  kind?: string;
+  goal?: string;
+  evidence_id?: string;
+  url?: string;
+  title?: string;
+  body?: string;
+  instructions?: string;
+  runtime?: string;
+  model?: string;
+  context?: Json;
 }

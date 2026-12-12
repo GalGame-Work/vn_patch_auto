@@ -11,9 +11,11 @@ License terms: https://www.mozilla.org/MPL/2.0/
 
   const links = [
     { href: '/admin', label: '总览', exact: true },
-    { href: '/admin/games', label: '游戏', exact: false },
-    { href: '/admin/patches', label: '补丁', exact: false },
+    { href: '/admin/agent', label: 'Agent 任务', exact: false },
     { href: '/admin/review', label: '待审核', exact: false },
+    { href: '/admin/publications', label: '发布', exact: false },
+    { href: '/admin/games', label: '作品', exact: false },
+    { href: '/admin/patches', label: '补丁', exact: false },
     { href: '/admin/sources', label: '数据源', exact: false },
     { href: '/admin/import', label: '历史导入', exact: false }
   ];
@@ -33,7 +35,7 @@ License terms: https://www.mozilla.org/MPL/2.0/
       {/each}
     </nav>
     <p class="side-note muted small">
-      管理操作直接调用后端接口，若后端未实现对应接口，页面会给出明确提示。
+      这是 Agent 工作台：查看工具轨迹、补充指令、审核归档方案并显式发布。
     </p>
     <AdminTokenPanel />
   </aside>
