@@ -339,7 +339,7 @@ pub async fn name(args: &Value) -> ToolOutcome {
         .map(|value| format!(" v{value}"))
         .unwrap_or_default();
     let display_name = format!("{display_work} {type_label}{version_part}");
-    let raw_file = format!("[{group}] {display_work} {type_label}{version_part}");
+    let raw_file = format!("暂存_[{group}] {display_work} {type_label}{version_part}");
     let file_name = sanitize_name(&raw_file);
     let mut warnings = Vec::new();
     if file_name.chars().count() >= 160 {
@@ -350,13 +350,57 @@ pub async fn name(args: &Value) -> ToolOutcome {
             warnings.push("适用版本疑似体验版，补丁收录范围可能不成立".into());
         }
     }
+    let nas = nas_name(args);
+    if nas.is_none() {
+        warnings.push(
+            "命名字段缺失、存在歧义或长度超限。file_name 仅供 ZIP 暂存，不得直接改原件或写入 NAS。"
+                .into(),
+        );
+    }
     ToolOutcome::ok(json!({
         "display_name": display_name,
         "file_name": format!("{file_name}.zip"),
+        "nas_file_name":nas,
         "plain_file_name": file_name,
-        "convention": "归档命名：[汉化组] 作品名 补丁类型 v版本.zip",
+        "convention": "[品牌][发售日]原题[v编号][平台][汉化组&V版本][汉化日][语言].partN.原格式（版本和分卷按证据选填）",
     }))
     .with_warnings(warnings)
+}
+
+fn nas_name(args: &Value) -> Option<String> {
+    let field = |key: &str| {
+        opt_str(args, key).filter(|s| !s.contains(['[', ']', '［', '］']) && sanitize_name(s) == *s)
+    };
+    let extension = field("format")?.to_ascii_lowercase();
+    if !matches!(extension.as_str(), "rar" | "zip" | "7z") {
+        return None;
+    }
+    let mut credit = field("group_name")?;
+    if let Some(v) = opt_str(args, "version") {
+        credit.push_str(&format!("&V{}", v.trim_start_matches(['v', 'V'])));
+    }
+    let volume = match args.get("volume_no") {
+        None => String::new(),
+        Some(v) => format!(".part{}", v.as_u64().filter(|n| *n > 0)?),
+    };
+    let name = format!(
+        "[{}][{}]{}[{}][{}][{}][{}][{}]{volume}.{extension}",
+        field("brand")?,
+        field("released")?,
+        field("work_title")?,
+        field("vndb_id")?,
+        field("platform")?,
+        credit,
+        field("patch_date")?,
+        field("language")?
+    );
+    let parsed = crate::archive_index::parser::parse(1, &name);
+    (name.len() <= 255
+        && sanitize_name(&name) == name
+        && parsed.status == "parsed"
+        && !parsed.fields.groups.is_empty()
+        && parsed.fields.title == field("work_title"))
+    .then_some(name)
 }
 
 fn sanitize_name(input: &str) -> String {
@@ -405,5 +449,11 @@ mod tests {
         assert!(file.ends_with(".zip"));
         assert!(!file.contains('/'));
         assert!(file.contains("示例组_测试"));
+        assert!(outcome.data["nas_file_name"].is_null());
+        let full=name(&json!({"brand":"品牌","released":"20010203","work_title":"原題","vndb_id":"v1&v2","platform":"Windows&Mac","group_name":"甲组×乙组","version":"1.0","patch_date":"20250203","language":"CHS&CHT","volume_no":2,"format":"rar"})).await;
+        assert_eq!(
+            full.data["nas_file_name"],
+            "[品牌][20010203]原題[v1&v2][Windows&Mac][甲组×乙组&V1.0][20250203][CHS&CHT].part2.rar"
+        );
     }
 }

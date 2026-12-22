@@ -5,12 +5,12 @@ License terms: https://www.mozilla.org/MPL/2.0/
 
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { ApiError, getPublications, publishPublication } from '$lib/api';
-  import { normalizePublication, pickArray } from '$lib/normalize';
-  import { createResource } from '$lib/resource.svelte';
-  import EmptyState from '$components/EmptyState.svelte';
-  import Loading from '$components/Loading.svelte';
-  import StatusMessage from '$components/StatusMessage.svelte';
+  import { ApiError, getPublications, publishPublication } from '#lib/api.ts';
+  import { normalizePublication, pickArray } from '#lib/normalize.ts';
+  import { createResource } from '#lib/resource.svelte.ts';
+  import EmptyState from '#lib/components/EmptyState.svelte';
+  import Loading from '#lib/components/Loading.svelte';
+  import StatusMessage from '#lib/components/StatusMessage.svelte';
 
   const resource = createResource(async () =>
     pickArray(await getPublications()).map(normalizePublication)
@@ -95,9 +95,8 @@ License terms: https://www.mozilla.org/MPL/2.0/
             <div class="actions">
               <button
                 type="button"
-                class="btn btn-primary btn-sm"
+                class={['btn btn-primary btn-sm', { confirming: armedId === item.id }]}
                 disabled={busyId === item.id}
-                class:confirming={armedId === item.id}
                 onclick={() => publish(item.id)}
               >
                 {busyId === item.id ? '发送中…' : armedId === item.id ? '再次点击确认发送' : '确认发布到 Telegram'}

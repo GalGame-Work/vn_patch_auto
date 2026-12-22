@@ -5,7 +5,8 @@
 FROM node:22-alpine AS build
 WORKDIR /app
 
-COPY package.json package-lock.json ./
+COPY package.json package-lock.json vite.config.ts tsconfig.json ./
+COPY src/app.html ./src/app.html
 RUN npm ci
 
 COPY . .

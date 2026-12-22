@@ -4,8 +4,7 @@
 //! 发布文案组合与结构化归档方案提交。
 //!
 //! `plan.submit` 是 Agent 唯一允许的数据库写入边界：
-//! 先做确定性策略校验，再在一个事务中写入待审核的
-//! 作品 / 补丁项目 / 版本 / 归档 / 人工审核单。
+//! 事务内保存方案和工具日志。作品、项目、版本与归档在审核通过时才写入。
 //! 模型自报的 confidence 只记录、不参与发布决策。
 
 use super::{artifacts::safe_entry_path, matching, new_id, opt_str, ToolOutcome};
@@ -34,27 +33,17 @@ pub async fn compose(args: &Value) -> ToolOutcome {
     if let Err(error) = net::validate_public_link(&source_url) {
         return ToolOutcome::fail("invalid_url", error);
     }
-    let mut text = format!("<b>{}</b>", html_escape(&work_title));
-    if let Some(version) = opt_str(args, "version") {
-        text.push_str(&format!("\n版本：{}", html_escape(&version)));
-    }
-    if let Some(applies) = opt_str(args, "applies_to") {
-        text.push_str(&format!("\n适用版本：{}", html_escape(&applies)));
-    }
-    if let Some(group) = opt_str(args, "group_name") {
-        text.push_str(&format!("\n汉化组：{}", html_escape(&group)));
-    }
-    if let Some(patch_type) = opt_str(args, "patch_type") {
-        text.push_str(&format!("\n类型：{}", html_escape(&patch_type)));
-    }
-    if let Some(summary) = opt_str(args, "summary") {
-        text.push_str(&format!("\n\n{}", html_escape(&summary)));
-    }
-    let suffix = format!(
-        "\n\n<a href=\"{}\">原始发布地址</a>",
-        html_escape(&source_url)
+    let limited = crate::agent::review::compose_preview(
+        &work_title,
+        opt_str(args, "group_name").as_deref(),
+        opt_str(args, "version").as_deref(),
+        opt_str(args, "platform").as_deref(),
+        opt_str(args, "language").as_deref(),
+        opt_str(args, "applies_to").as_deref(),
+        opt_str(args, "patch_type").as_deref(),
+        opt_str(args, "summary").as_deref(),
+        &source_url,
     );
-    let limited = telegram_limited(&text, &suffix, 4096);
     ToolOutcome::ok(json!({
         "text": limited,
         "chars": limited.chars().count(),
@@ -64,14 +53,26 @@ pub async fn compose(args: &Value) -> ToolOutcome {
     }))
 }
 
-pub async fn submit(state: &AppState, task_id: &str, args: &Value) -> ToolOutcome {
-    match submit_inner(state, task_id, args).await {
+pub async fn submit(
+    state: &AppState,
+    task_id: &str,
+    run_id: &str,
+    args: &Value,
+    started: std::time::Instant,
+) -> ToolOutcome {
+    match submit_inner(state, task_id, run_id, args, started).await {
         Ok(value) => ToolOutcome::ok(value),
         Err(outcome) => outcome,
     }
 }
 
-async fn submit_inner(state: &AppState, task_id: &str, args: &Value) -> Result<Value, ToolOutcome> {
+async fn submit_inner(
+    state: &AppState,
+    task_id: &str,
+    run_id: &str,
+    args: &Value,
+    started: std::time::Instant,
+) -> Result<Value, ToolOutcome> {
     let mut plan: ArchivePlan = serde_json::from_value(args.clone()).map_err(|error| {
         ToolOutcome::fail("invalid_arguments", format!("归档方案结构无效：{error}"))
     })?;
@@ -80,9 +81,17 @@ async fn submit_inner(state: &AppState, task_id: &str, args: &Value) -> Result<V
 
     // 读取证据，既用于溯源，也参与确定性分类信号检查。
     let mut evidence_content = String::new();
+    let mut revisions = json!({});
+    let anchor = sqlx::query_scalar::<_, String>("SELECT input_json FROM agent_tasks WHERE id=?")
+        .bind(task_id)
+        .fetch_one(&state.db)
+        .await
+        .map_err(db_error)?;
+    let anchor: Value =
+        serde_json::from_str(&anchor).map_err(|_| ToolOutcome::fail("db_error", "任务输入损坏"))?;
     for evidence_id in plan.evidence_ids.iter().take(MAX_EVIDENCE) {
-        let row = sqlx::query("SELECT title,content,url FROM evidence WHERE id=?")
-            .bind(evidence_id)
+        let row = sqlx::query("SELECT r.title,r.content,r.revision FROM evidence_revisions r JOIN evidence e ON r.evidence_id=e.id WHERE e.id=? AND r.revision=COALESCE(?,e.revision)")
+            .bind(evidence_id).bind(if anchor["evidence_id"]==*evidence_id{anchor["revision"].as_i64()}else{None})
             .fetch_optional(&state.db)
             .await
             .map_err(|_| ToolOutcome::fail("db_error", "读取证据失败"))?
@@ -92,6 +101,7 @@ async fn submit_inner(state: &AppState, task_id: &str, args: &Value) -> Result<V
                     format!("证据 {evidence_id} 不存在；请先导入或检索来源记录"),
                 )
             })?;
+        revisions[evidence_id] = json!(row.get::<i64, _>("revision"));
         evidence_content.push_str(&row.get::<String, _>("title"));
         evidence_content.push('\n');
         evidence_content.push_str(&row.get::<String, _>("content"));
@@ -148,8 +158,8 @@ async fn submit_inner(state: &AppState, task_id: &str, args: &Value) -> Result<V
     }
 
     // 归档文件必须先落在沙箱内，并校验哈希；未提供哈希时以实际文件为准。
-    let mut verified_archives = Vec::new();
-    for archive in &plan.archives {
+    let mut hashes = std::collections::HashSet::new();
+    for archive in &mut plan.archives {
         let path = state
             .sandbox
             .resolve_read(&archive.storage_path)
@@ -177,53 +187,145 @@ async fn submit_inner(state: &AppState, task_id: &str, args: &Value) -> Result<V
                 ));
             }
         }
-        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        verified_archives.push((
-            archive.file_name.clone(),
-            actual_hash,
-            size as i64,
-            archive.storage_path.clone(),
-            archive.manifest.clone(),
-            archive.entries.clone(),
-        ));
-    }
-    // 同一方案内的候选文件不得重复。
-    for left in 0..verified_archives.len() {
-        for right in (left + 1)..verified_archives.len() {
-            if verified_archives[left].1 == verified_archives[right].1 {
-                return Err(ToolOutcome::fail_details(
-                    "duplicate_archive",
-                    "同一方案中出现了内容相同的归档文件",
-                    false,
-                    json!({"sha256": verified_archives[left].1}),
-                ));
-            }
+        archive.size_bytes = std::fs::metadata(&path)
+            .map_err(|_| ToolOutcome::fail("metadata_error", "读取文件大小失败"))?
+            .len() as i64;
+        if !hashes.insert(actual_hash.clone()) {
+            return Err(ToolOutcome::fail("duplicate_archive", "方案内归档重复"));
         }
+        archive.sha256 = Some(actual_hash);
     }
-
     let mut tx = state
         .db
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
-        .map_err(|_| ToolOutcome::fail("db_error", "开始归档事务失败"))?;
-
-    let work_id = upsert_work(&mut tx, &plan).await?;
-    let release_id = match plan.version.release_vndb_id.as_deref() {
-        Some(release_vndb_id) => {
-            Some(upsert_release(&mut tx, &work_id, release_vndb_id, &plan).await?)
+        .map_err(db_error)?;
+    let valid: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM agent_tasks WHERE id=? AND run_id=? AND state='running')",
+    )
+    .bind(task_id)
+    .bind(run_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db_error)?;
+    if !valid {
+        return Err(ToolOutcome::fail("task_not_running", "任务运行已结束"));
+    }
+    if let Some(row) = sqlx::query("SELECT id,plan_json FROM agent_reviews WHERE task_id=?")
+        .bind(task_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_error)?
+    {
+        let previous: Value = serde_json::from_str(row.get("plan_json"))
+            .map_err(|_| ToolOutcome::fail("db_error", "审核方案损坏"))?;
+        if previous["planned_plan"] == *args {
+            return Ok(json!({"status":"submitted","review_id":row.get::<String,_>("id")}));
         }
+        return Err(ToolOutcome::fail(
+            "already_submitted",
+            "本轮已提交方案，请结束任务",
+        ));
+    }
+    for hash in hashes {
+        let duplicate:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM archives WHERE sha256=? AND state!='rejected') OR EXISTS(SELECT 1 FROM agent_reviews r,json_each(r.plan_json,'$.normalized.archives') a WHERE r.state='pending' AND json_extract(a.value,'$.sha256')=?)").bind(&hash).bind(&hash).fetch_one(&mut *tx).await.map_err(db_error)?;
+        if duplicate {
+            return Err(ToolOutcome::fail(
+                "duplicate_archive",
+                "已存在相同内容的归档或审核方案",
+            ));
+        }
+    }
+    let snapshot = json!({"schema":"vn_patch_archive_plan/2","evidence_ids":plan.evidence_ids,"revisions":revisions,"planned_plan":args,"normalized":plan,"policy":{"checked":true,"auto_publish_eligible":false,"model_confidence":plan.confidence}});
+    let review_id = new_id();
+    sqlx::query("INSERT INTO agent_reviews(id,task_id,plan_json) VALUES (?,?,?)")
+        .bind(&review_id)
+        .bind(task_id)
+        .bind(snapshot.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+    let result = json!({"status":"submitted","review_id":review_id});
+    sqlx::query("UPDATE agent_tasks SET result_json=? WHERE id=?")
+        .bind(result.to_string())
+        .bind(task_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+    crate::agent::journal::record_tool_call(
+        &mut *tx,
+        task_id,
+        "plan.submit",
+        args,
+        &ToolOutcome::ok(result.clone()).as_value(),
+        true,
+        None,
+        started.elapsed().as_millis() as u64,
+        None,
+    )
+    .await
+    .map_err(db_error)?;
+    crate::agent::journal::append_event(
+        &mut *tx,
+        task_id,
+        "tool",
+        &json!({"tool":"plan.submit","ok":true,"review_id":review_id}),
+    )
+    .await
+    .map_err(db_error)?;
+    tx.commit().await.map_err(db_error)?;
+    Ok(result)
+}
+
+fn db_error(error: sqlx::Error) -> ToolOutcome {
+    tracing::error!(%error,"方案事务失败");
+    ToolOutcome::fail("db_error", "方案事务失败")
+}
+
+pub async fn materialize(
+    state: &AppState,
+    tx: &mut Transaction<'_, Sqlite>,
+    snapshot: &mut Value,
+) -> Result<(), ToolOutcome> {
+    let plan: ArchivePlan = serde_json::from_value(snapshot["normalized"].clone())
+        .map_err(|_| ToolOutcome::fail("invalid_plan", "方案字段无效"))?;
+    validate_plan(&plan)?;
+    let plan = &plan;
+    let work_id = upsert_work(tx, plan).await?;
+    let release_id = match plan.version.release_vndb_id.as_deref() {
+        Some(release_vndb_id) => Some(upsert_release(tx, &work_id, release_vndb_id, plan).await?),
         None => None,
     };
-    let project_id = upsert_project(&mut tx, &work_id, &plan).await?;
-    let version_id = upsert_version(&mut tx, &project_id, release_id.as_deref(), &plan).await?;
+    let project_id = upsert_project(tx, &work_id, plan).await?;
+    let version_id = upsert_version(tx, &project_id, release_id.as_deref(), plan).await?;
 
     let mut archive_ids = Vec::new();
-    for (file_name, sha256, size, storage_path, manifest, entries) in verified_archives {
+    for archive in &plan.archives {
+        let sha256 = archive
+            .sha256
+            .as_deref()
+            .ok_or_else(|| ToolOutcome::fail("missing_hash", "方案缺少实测哈希"))?;
+        let path = state
+            .sandbox
+            .resolve_read(&archive.storage_path)
+            .map_err(|e| ToolOutcome::fail("invalid_path", e))?;
+        if file_sha256(&path).map_err(|_| ToolOutcome::fail("hash_error", "无法重新核验文件"))?
+            != sha256
+        {
+            return Err(ToolOutcome::fail("hash_error", "审核前文件已变化"));
+        }
+        let (file_name, size, storage_path, manifest, entries) = (
+            &archive.file_name,
+            archive.size_bytes,
+            &archive.storage_path,
+            &archive.manifest,
+            &archive.entries,
+        );
         let existing = sqlx::query(
-            "SELECT a.id,v.id AS version_id,v.project_id FROM archives a JOIN patch_versions v ON v.id=a.patch_version_id WHERE a.sha256=? LIMIT 1",
+            "SELECT a.id,v.id AS version_id,v.project_id FROM archives a JOIN patch_versions v ON v.id=a.patch_version_id WHERE a.sha256=? AND a.state!='rejected' LIMIT 1",
         )
-        .bind(&sha256)
-        .fetch_optional(&mut *tx)
+        .bind(sha256)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(|_| ToolOutcome::fail("db_error", "检查重复归档失败"))?;
         if let Some(row) = existing {
@@ -252,12 +354,12 @@ async fn submit_inner(state: &AppState, task_id: &str, args: &Value) -> Result<V
         )
         .bind(&archive_id)
         .bind(&version_id)
-        .bind(&sha256)
+        .bind(sha256)
         .bind(size)
-        .bind(&file_name)
-        .bind(&storage_path)
+        .bind(file_name)
+        .bind(storage_path)
         .bind(manifest.to_string())
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(|_| ToolOutcome::fail("db_error", "写入归档记录失败"))?;
         for entry in entries.iter().take(5000) {
@@ -288,89 +390,19 @@ async fn submit_inner(state: &AppState, task_id: &str, args: &Value) -> Result<V
                 .bind(path)
                 .bind(entry.get("size").and_then(Value::as_i64).unwrap_or(0))
                 .bind(kind)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await
                 .map_err(|_| ToolOutcome::fail("db_error", "写入归档文件清单失败"))?;
         }
         archive_ids.push(archive_id);
     }
 
-    let plan_snapshot = json!({
-        "schema": "vn_patch_archive_plan/1",
-        "work_id": work_id,
-        "release_id": release_id,
-        "project_id": project_id,
-        "version_id": version_id,
-        "archive_ids": archive_ids,
-        "evidence_ids": plan.evidence_ids,
-        "planned_plan": args,
-        "normalized": plan,
-        "policy": {
-            "checked": true,
-            "auto_publish_eligible": false,
-            "model_confidence": plan.confidence,
-        },
-    });
-
-    let existing = sqlx::query("SELECT id,state FROM agent_reviews WHERE task_id=?")
-        .bind(task_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|_| ToolOutcome::fail("db_error", "查询审核单失败"))?;
-    let review_id = if let Some(row) = existing {
-        let state: String = row.get("state");
-        if state == "approved" {
-            return Err(ToolOutcome::fail(
-                "already_reviewed",
-                "该任务已经审核通过，不能再次提交方案；如需更新请创建新任务",
-            ));
-        }
-        let id: String = row.get("id");
-        sqlx::query(
-            "UPDATE agent_reviews SET plan_json=?,state='pending',decided_at=NULL WHERE id=?",
-        )
-        .bind(plan_snapshot.to_string())
-        .bind(&id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|_| ToolOutcome::fail("db_error", "更新审核单失败"))?;
-        id
-    } else {
-        let id = new_id();
-        sqlx::query(
-            "INSERT INTO agent_reviews(id,task_id,state,plan_json) VALUES (?,?,'pending',?)",
-        )
-        .bind(&id)
-        .bind(task_id)
-        .bind(plan_snapshot.to_string())
-        .execute(&mut *tx)
-        .await
-        .map_err(|_| ToolOutcome::fail("db_error", "创建审核单失败"))?;
-        id
-    };
-
-    let result = json!({
-        "status": "waiting_review",
-        "review_id": review_id,
-        "work_id": work_id,
-        "release_id": release_id,
-        "project_id": project_id,
-        "version_id": version_id,
-        "archive_ids": archive_ids,
-    });
-    sqlx::query(
-        "UPDATE agent_tasks SET state='waiting_review',result_json=?,error=NULL,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",
-    )
-    .bind(result.to_string())
-    .bind(task_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|_| ToolOutcome::fail("db_error", "更新任务状态失败"))?;
-
-    tx.commit()
-        .await
-        .map_err(|_| ToolOutcome::fail("db_error", "提交归档事务失败"))?;
-    Ok(result)
+    snapshot["work_id"] = json!(work_id);
+    snapshot["release_id"] = json!(release_id);
+    snapshot["project_id"] = json!(project_id);
+    snapshot["version_id"] = json!(version_id);
+    snapshot["archive_ids"] = json!(archive_ids);
+    Ok(())
 }
 
 async fn upsert_work(
@@ -395,7 +427,7 @@ async fn upsert_work(
     .filter(|name| !name.trim().is_empty())
     .collect();
     for name in &names {
-        if work_id.is_some() {
+        if work_id.is_some() || plan.work.vndb_id.is_some() {
             break;
         }
         work_id = sqlx::query_scalar(
@@ -549,18 +581,10 @@ async fn upsert_version(
     .await
     .map_err(|_| ToolOutcome::fail("db_error", "查询补丁版本失败"))?
     {
-        sqlx::query(
-            "UPDATE patch_versions SET version=COALESCE(?,version),applies_to=COALESCE(?,applies_to),release_id=COALESCE(?,release_id),source_url=? WHERE id=?",
-        )
-        .bind(&plan.version.version)
-        .bind(&plan.version.applies_to)
-        .bind(release_id)
-        .bind(&plan.version.source_url)
-        .bind(&id)
-        .execute(&mut **tx)
-        .await
-        .map_err(|_| ToolOutcome::fail("db_error", "更新补丁版本失败"))?;
-        return Ok(id);
+        return Err(ToolOutcome::fail(
+            "duplicate_version",
+            format!("版本已存在：{id}"),
+        ));
     }
     let id = new_id();
     sqlx::query(
@@ -722,6 +746,9 @@ fn validate_plan(plan: &ArchivePlan) -> Result<(), ToolOutcome> {
             ));
         }
     }
+    if plan.evidence_ids.len() > MAX_EVIDENCE {
+        return Err(ToolOutcome::fail("too_many_evidence", "证据超过上限"));
+    }
     if plan.archives.len() > MAX_ARCHIVES {
         return Err(ToolOutcome::fail(
             "too_many_archives",
@@ -803,43 +830,6 @@ fn file_sha256(path: &Path) -> Result<String, std::io::Error> {
         hasher.update(&buffer[..read]);
     }
     Ok(format!("{:x}", hasher.finalize()))
-}
-
-fn html_escape(input: &str) -> String {
-    input
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
-fn telegram_limited(body: &str, suffix: &str, limit: usize) -> String {
-    let suffix_len = suffix.chars().count();
-    if suffix_len >= limit {
-        return body.chars().take(limit).collect();
-    }
-    if body.chars().count() + suffix_len <= limit {
-        return format!("{body}{suffix}");
-    }
-    let budget = limit - suffix_len;
-    let mut head: String = body.chars().take(budget).collect();
-    if let Some(index) = head.rfind(char::is_whitespace) {
-        if !head[..index].trim().is_empty() {
-            head.truncate(index);
-        }
-    }
-    if let Some(index) = head.rfind('<') {
-        if !head[index..].contains('>') {
-            head.truncate(index);
-        }
-    }
-    if let Some(index) = head.rfind('&') {
-        if !head[index..].contains(';') {
-            head.truncate(index);
-        }
-    }
-    head.push_str(suffix);
-    head
 }
 
 #[cfg(test)]

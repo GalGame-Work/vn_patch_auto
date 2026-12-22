@@ -5,13 +5,13 @@ License terms: https://www.mozilla.org/MPL/2.0/
 
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { ApiError, createSource, getSources } from '$lib/api';
-  import { normalizeSource, pickArray } from '$lib/normalize';
-  import { createResource } from '$lib/resource.svelte';
-  import EmptyState from '$components/EmptyState.svelte';
-  import Loading from '$components/Loading.svelte';
-  import SourceCard from '$components/SourceCard.svelte';
-  import StatusMessage from '$components/StatusMessage.svelte';
+  import { ApiError, createSource, getSources } from '#lib/api.ts';
+  import { normalizeSource, pickArray } from '#lib/normalize.ts';
+  import { createResource } from '#lib/resource.svelte.ts';
+  import EmptyState from '#lib/components/EmptyState.svelte';
+  import Loading from '#lib/components/Loading.svelte';
+  import SourceCard from '#lib/components/SourceCard.svelte';
+  import StatusMessage from '#lib/components/StatusMessage.svelte';
 
   const resource = createResource(async () => pickArray(await getSources()).map(normalizeSource));
 
@@ -229,7 +229,7 @@ License terms: https://www.mozilla.org/MPL/2.0/
               type={URL_KINDS.includes(kind) ? 'url' : 'text'}
               bind:value={configValue}
               placeholder={option?.configPlaceholder ?? ''}
-              class:mono={kind === 'github_releases'}
+              class={{ mono: kind === 'github_releases' }}
               required
               aria-invalid={attempted && !configValid}
               aria-describedby={attempted && !configValid ? 'source-config-error' : 'source-config-label'}

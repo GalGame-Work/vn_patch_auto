@@ -56,11 +56,15 @@ pub async fn handle_task(
         }
     };
 
+    let run_id = headers
+        .get("x-run-id")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
     let response = match payload {
         Value::Array(requests) => {
             let mut replies = Vec::new();
             for request in requests {
-                if let Some(reply) = handle_one(&state, &task_id, request).await {
+                if let Some(reply) = handle_one(&state, &task_id, run_id, request).await {
                     replies.push(reply);
                 }
             }
@@ -69,7 +73,7 @@ pub async fn handle_task(
             }
             Value::Array(replies)
         }
-        other => match handle_one(&state, &task_id, other).await {
+        other => match handle_one(&state, &task_id, run_id, other).await {
             Some(reply) => reply,
             None => return (StatusCode::ACCEPTED, Json(json!({}))).into_response(),
         },
@@ -77,7 +81,12 @@ pub async fn handle_task(
     Json(response).into_response()
 }
 
-async fn handle_one(state: &AppState, task_id: &str, request: Value) -> Option<Value> {
+async fn handle_one(
+    state: &AppState,
+    task_id: &str,
+    run_id: &str,
+    request: Value,
+) -> Option<Value> {
     let id = request.get("id").cloned();
     let Some(method) = request.get("method").and_then(Value::as_str) else {
         return Some(rpc_error(id, -32600, "缺少 method"));
@@ -113,7 +122,7 @@ async fn handle_one(state: &AppState, task_id: &str, request: Value) -> Option<V
                 })).collect::<Vec<_>>()
             }))
         }
-        "tools/call" => return Some(call_tool(state, task_id, id, params).await),
+        "tools/call" => return Some(call_tool(state, task_id, run_id, id, params).await),
         "resources/list" => Some(json!({"resources": []})),
         "prompts/list" => Some(json!({"prompts": []})),
         _ => None,
@@ -125,7 +134,13 @@ async fn handle_one(state: &AppState, task_id: &str, request: Value) -> Option<V
     }
 }
 
-async fn call_tool(state: &AppState, task_id: &str, id: Option<Value>, params: Value) -> Value {
+async fn call_tool(
+    state: &AppState,
+    task_id: &str,
+    run_id: &str,
+    id: Option<Value>,
+    params: Value,
+) -> Value {
     let raw_name = params
         .get("name")
         .and_then(Value::as_str)
@@ -138,24 +153,10 @@ async fn call_tool(state: &AppState, task_id: &str, id: Option<Value>, params: V
         .cloned()
         .unwrap_or_else(|| json!({}));
 
-    // Runtime 侧的状态可能滞后；每次调用前以数据库状态为准。
-    let task_state: Option<String> = sqlx::query_scalar("SELECT state FROM agent_tasks WHERE id=?")
-        .bind(task_id)
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten();
-    match task_state.as_deref() {
-        Some("running" | "waiting_review") => {}
-        Some("paused") => return tool_error(id, "paused", "任务已暂停，工具调用被拒绝"),
-        Some("cancelled") => return tool_error(id, "cancelled", "任务已取消，工具调用被拒绝"),
-        Some(_) => return tool_error(id, "task_not_running", "任务不在运行状态"),
-        None => return tool_error(id, "task_not_found", "任务不存在"),
-    }
-
     let gateway = ToolGateway {
         state,
         task_id,
+        run_id,
         profile: PermissionProfile::ingest(),
         cancel: None::<&AtomicBool>,
     };

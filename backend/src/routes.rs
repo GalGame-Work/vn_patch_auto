@@ -52,6 +52,13 @@ pub fn router(state: AppState) -> Router {
         .route("/tools", get(tool_specs))
         .route("/agent/config", get(agent_config))
         .route("/import/telegram", post(import_telegram))
+        .route("/history/import", post(crate::archive_index::import))
+        .route("/history/batches", get(crate::archive_index::batches))
+        .route("/history/entries", get(crate::archive_index::entries))
+        .route(
+            "/history/telegram",
+            get(history::links::list).post(history::links::decide),
+        )
         // 兼容旧前端路由。
         .route("/review", get(reviews_legacy))
         .route("/review/{id}/approve", post(approve_review))
@@ -63,6 +70,7 @@ pub fn router(state: AppState) -> Router {
 
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/catalog/stats", get(catalog_stats))
         .route("/api/games", get(games))
         .route("/api/patches", get(patches))
         .route("/api/submissions", post(submit_link))
@@ -142,12 +150,19 @@ fn fts_prefix_query(input: &str) -> String {
         .join(" AND ")
 }
 
+async fn catalog_stats(State(state): State<AppState>) -> Result<Json<Value>, Response> {
+    let row=sqlx::query("SELECT count(DISTINCT p.work_id) games,count(*) patches FROM patch_projects p WHERE p.status IN ('approved','archived') AND EXISTS(SELECT 1 FROM patch_versions v WHERE v.project_id=p.id AND v.visible=1)").fetch_one(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"读取公开统计失败"))?;
+    Ok(Json(
+        json!({"games":row.get::<i64,_>("games"),"patches":row.get::<i64,_>("patches")}),
+    ))
+}
+
 async fn games(
     State(state): State<AppState>,
     Query(query): Query<SearchQuery>,
 ) -> Result<Json<Vec<GameView>>, Response> {
     let columns = "w.id, w.original_title, w.chinese_title, w.english_title, w.cover_url, w.developer, w.release_date, w.vndb_id, w.aliases_json, count(p.id) AS patch_count";
-    let join = "FROM works w LEFT JOIN patch_projects p ON p.work_id=w.id AND p.status IN ('approved','archived')";
+    let join = "FROM works w JOIN patch_projects p ON p.work_id=w.id AND p.status IN ('approved','archived') AND EXISTS(SELECT 1 FROM patch_versions v WHERE v.project_id=p.id AND v.visible=1)";
     let rows = if let Some(q) = query.q.as_deref().filter(|v| !v.trim().is_empty()) {
         if q.len() > 200 {
             return Err(api_error(StatusCode::BAD_REQUEST, "搜索词不能超过 200 个字节"));
@@ -211,12 +226,12 @@ async fn patches(
 ) -> Result<Json<Vec<PatchView>>, Response> {
     let base = "SELECT p.id,p.work_id,p.canonical_name,p.group_name,p.patch_type,p.summary,p.status,p.created_at,
                 COALESCE(w.chinese_title,w.original_title,w.english_title,p.canonical_name) AS game_title,
-                (SELECT v.version FROM patch_versions v WHERE v.project_id=p.id ORDER BY v.created_at DESC LIMIT 1) AS version,
-                (SELECT v.applies_to FROM patch_versions v WHERE v.project_id=p.id ORDER BY v.created_at DESC LIMIT 1) AS applies_to,
-                (SELECT v.source_url FROM patch_versions v WHERE v.project_id=p.id ORDER BY v.created_at DESC LIMIT 1) AS source_url,
-                (SELECT max(tp.published_at) FROM telegram_publications tp JOIN patch_versions v ON v.id=tp.patch_version_id WHERE v.project_id=p.id AND tp.state='published') AS published_at
+                (SELECT v.version FROM patch_versions v WHERE v.project_id=p.id AND v.visible=1 ORDER BY v.created_at DESC,v.rowid DESC LIMIT 1) AS version,
+                (SELECT v.applies_to FROM patch_versions v WHERE v.project_id=p.id AND v.visible=1 ORDER BY v.created_at DESC,v.rowid DESC LIMIT 1) AS applies_to,
+                (SELECT v.source_url FROM patch_versions v WHERE v.project_id=p.id AND v.visible=1 ORDER BY v.created_at DESC,v.rowid DESC LIMIT 1) AS source_url,
+                (SELECT max(tp.published_at) FROM telegram_publications tp JOIN patch_versions v ON v.id=tp.patch_version_id WHERE v.project_id=p.id AND v.visible=1 AND tp.state='published') AS published_at
                 FROM patch_projects p LEFT JOIN works w ON w.id=p.work_id
-                WHERE p.status IN ('approved','archived')";
+                WHERE p.status IN ('approved','archived') AND EXISTS(SELECT 1 FROM patch_versions v WHERE v.project_id=p.id AND v.visible=1)";
     let rows = if let Some(q) = query.q.as_deref().filter(|v| !v.trim().is_empty()) {
         let pattern = format!("%{}%", q.trim());
         sqlx::query(&format!(
@@ -362,13 +377,13 @@ async fn stats(State(state): State<AppState>) -> Result<Json<Value>, Response> {
     ) = tokio::try_join!(
         sqlx::query_scalar("SELECT count(*) FROM works").fetch_one(&state.db),
         sqlx::query_scalar(
-            "SELECT count(*) FROM patch_projects WHERE status IN ('approved','archived')"
+            "SELECT count(*) FROM patch_projects p WHERE status IN ('approved','archived') AND EXISTS(SELECT 1 FROM patch_versions v WHERE v.project_id=p.id AND v.visible=1)"
         )
         .fetch_one(&state.db),
-        sqlx::query_scalar("SELECT count(*) FROM agent_reviews WHERE state='pending'")
+        sqlx::query_scalar("SELECT count(*) FROM agent_reviews r JOIN agent_tasks t ON t.id=r.task_id WHERE r.state='pending' AND t.state='waiting_review'")
             .fetch_one(&state.db),
         sqlx::query_scalar("SELECT count(*) FROM sources WHERE enabled=1").fetch_one(&state.db),
-        sqlx::query_scalar("SELECT count(*) FROM telegram_publications WHERE state='published'")
+        sqlx::query_scalar("SELECT count(*) FROM telegram_publications t JOIN patch_versions v ON v.id=t.patch_version_id AND v.visible=1 WHERE state='published'")
             .fetch_one(&state.db),
         sqlx::query_scalar("SELECT count(*) FROM agent_tasks WHERE state='running'")
             .fetch_one(&state.db),
@@ -558,9 +573,15 @@ async fn task_detail(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Response> {
+    // 同一响应的任务、审计、审核和预览必须属于同一个数据库快照。
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "读取任务快照失败"))?;
     let row = sqlx::query("SELECT * FROM agent_tasks WHERE id=?")
         .bind(&id)
-        .fetch_optional(&state.db)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "读取任务失败"))?
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "任务不存在"))?;
@@ -568,7 +589,7 @@ async fn task_detail(
         "SELECT seq,kind,payload_json,created_at FROM agent_events WHERE task_id=? ORDER BY seq LIMIT 1000",
     )
     .bind(&id)
-    .fetch_all(&state.db)
+    .fetch_all(&mut *tx)
     .await
     .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "读取任务事件失败"))?;
     let tool_calls = sqlx::query(
@@ -576,19 +597,12 @@ async fn task_detail(
          FROM agent_tool_calls WHERE task_id=? ORDER BY seq LIMIT 1000",
     )
     .bind(&id)
-    .fetch_all(&state.db)
+    .fetch_all(&mut *tx)
     .await
     .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "读取工具调用失败"))?;
-    let review_row =
-        sqlx::query_scalar::<_, String>("SELECT id FROM agent_reviews WHERE task_id=? LIMIT 1")
-            .bind(&id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "读取审核单失败"))?;
-    let review_value = match review_row {
-        Some(review_id) => review::get(&state, &review_id).await.ok(),
-        None => None,
-    };
+    let review_value = review::for_task(&mut tx, &id)
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "读取审核单失败"))?;
     let publications = sqlx::query(
         "SELECT tp.id,tp.state,tp.message_id,tp.preview_text,tp.published_at
          FROM telegram_publications tp
@@ -597,9 +611,12 @@ async fn task_detail(
          ) ORDER BY tp.created_at DESC",
     )
     .bind(&id)
-    .fetch_all(&state.db)
+    .fetch_all(&mut *tx)
     .await
     .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "读取发布记录失败"))?;
+    tx.commit()
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "提交任务快照失败"))?;
 
     Ok(Json(json!({
         "task": {
@@ -802,35 +819,34 @@ async fn reviews_legacy(
     State(state): State<AppState>,
     Query(query): Query<ReviewQuery>,
 ) -> Result<Json<Vec<Value>>, Response> {
-    let items = review::list(&state, Some("pending"), query.limit.unwrap_or(50))
-        .await
-        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, &error))?;
+    let items = sqlx::query(
+        "SELECT r.id,r.task_id,r.created_at,r.plan_json,t.kind FROM agent_reviews r
+        JOIN agent_tasks t ON r.task_id=t.id WHERE r.state='pending' AND t.state='waiting_review'
+        ORDER BY r.created_at DESC LIMIT ? OFFSET ?",
+    )
+    .bind(query.limit.unwrap_or(50).clamp(1, 200))
+    .bind(query.offset.unwrap_or(0).max(0))
+    .fetch_all(&state.db)
+    .await
+    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "读取审核队列失败"))?;
     let mut mapped = Vec::new();
     for item in items {
-        let review_id = item
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let detail = review::get(&state, &review_id).await.ok();
-        let plan = detail
-            .as_ref()
-            .and_then(|value| value.get("plan"))
-            .cloned()
-            .unwrap_or(Value::Null);
+        let plan: Value = serde_json::from_str(item.get("plan_json"))
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "审核方案损坏"))?;
         let normalized = plan.get("normalized").cloned().unwrap_or(Value::Null);
         mapped.push(json!({
-            "id": review_id,
+            "id": item.get::<&str,_>("id"),
+            "task_id": item.get::<&str,_>("task_id"),
             "raw_item_id": normalized.get("evidence_ids").and_then(|ids| ids.get(0)).and_then(Value::as_str),
             "patch_id": plan.get("project_id").and_then(Value::as_str),
             "title": normalized.pointer("/project/canonical_name").and_then(Value::as_str),
             "url": normalized.pointer("/version/source_url").and_then(Value::as_str),
             "content": normalized.pointer("/project/summary").and_then(Value::as_str).unwrap_or_default(),
-            "source_name": item.get("kind").and_then(Value::as_str),
+            "source_name": item.get::<&str,_>("kind"),
             "extraction": normalized,
             "confidence": normalized.get("confidence").cloned().unwrap_or(json!(0)),
             "error": Value::Null,
-            "created_at": item.get("created_at").cloned().unwrap_or(Value::Null),
+            "created_at": item.get::<&str,_>("created_at"),
         }));
     }
     Ok(Json(mapped))
@@ -900,7 +916,7 @@ async fn agent_config(State(state): State<AppState>) -> Json<Value> {
         "token_budget": agent.token_budget,
         "max_seconds": agent.max_seconds,
         "max_parallel": agent.max_parallel,
-        "auto_publish": agent.auto_publish,
+        "auto_publish": false,"auto_publish_requested":agent.auto_publish,
         "trusted_source_kinds": state.cfg.trusted_source_kinds,
         "opencode": {
             "server_url": agent.opencode.server_url,

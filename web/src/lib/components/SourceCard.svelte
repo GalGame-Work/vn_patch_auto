@@ -4,7 +4,7 @@ License terms: https://www.mozilla.org/MPL/2.0/
 -->
 
 <script lang="ts">
-  import type { SourceItem } from '$lib/types';
+  import type { SourceItem } from '#lib/types.ts';
 
   interface Props {
     source: SourceItem;
@@ -17,13 +17,13 @@ License terms: https://www.mozilla.org/MPL/2.0/
   );
 </script>
 
-<article class="card source-card" class:disabled={source.enabled === false}>
+<article class={['card source-card', { 'disabled': source.enabled === false }]}>
   <header class="card-head">
     <h3 class="card-title">
       {source.name}
       {#if source.isAI}<span class="badge badge-ai">AI</span>{/if}
     </h3>
-    <span class="badge" class:badge-off={source.enabled === false}>{enabledText}</span>
+    <span class={['badge', { 'badge-off': source.enabled === false }]}>{enabledText}</span>
   </header>
 
   <dl class="detail">

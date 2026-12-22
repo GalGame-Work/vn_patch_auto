@@ -9,7 +9,7 @@ use sqlx::SqlitePool;
 use uuid::Uuid;
 
 pub async fn append_event(
-    db: &SqlitePool,
+    db: impl sqlx::Executor<'_, Database = sqlx::Sqlite>,
     task_id: &str,
     kind: &str,
     payload: &Value,
@@ -30,7 +30,7 @@ pub async fn append_event(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn record_tool_call(
-    db: &SqlitePool,
+    db: impl sqlx::Executor<'_, Database = sqlx::Sqlite>,
     task_id: &str,
     tool_name: &str,
     arguments: &Value,
@@ -75,13 +75,22 @@ pub async fn model_step(
     Ok(())
 }
 
-pub async fn set_step(db: &SqlitePool, task_id: &str, step: i64) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE agent_tasks SET step=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",
+pub async fn set_step(
+    db: &SqlitePool,
+    task_id: &str,
+    run_id: &str,
+    step: i64,
+) -> Result<(), sqlx::Error> {
+    let result=sqlx::query(
+        "UPDATE agent_tasks SET step=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND state='running' AND run_id=?",
     )
     .bind(step)
     .bind(task_id)
+    .bind(run_id)
     .execute(db)
     .await?;
+    if result.rows_affected() == 0 {
+        return Err(sqlx::Error::RowNotFound);
+    }
     Ok(())
 }

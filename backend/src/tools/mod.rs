@@ -259,6 +259,11 @@ pub fn spec(name: &str) -> Option<ToolSpecView> {
                 &["url"],
             ),
         ),
+        "history.search" => (
+            Risk::Read,
+            "检索历史清单的作品、补丁、版本与分卷。仅返回线索，不能推断文件存在、内容相同、已审核或已发布。",
+            schema_object(json!({"q":{"type":"string"},"vndb_id":{"type":"string"},"version":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":10},"offset":{"type":"integer","minimum":0}}),&[]),
+        ),
         "telegram.search" => (
             Risk::Read,
             "在已导入的 Telegram 历史记录中检索补丁消息与附件链接。不会访问 Telegram 实时接口，也不会发布消息。",
@@ -401,11 +406,15 @@ pub fn spec(name: &str) -> Option<ToolSpecView> {
         ),
         "patch.name" => (
             Risk::Read,
-            "按 vn_patch 归档命名规范生成安全文件名与标准显示名。",
+            "生成暂存显示名。字段齐全时 nas_file_name 返回正式 NAS 候选名，不改名、不写文件。",
             schema_object(
                 json!({
                     "work_title": {"type": "string"},
                     "chinese_title": {"type": "string"},
+                    "brand":{"type":"string"},"released":{"type":"string"},
+                    "vndb_id":{"type":"string"},"platform":{"type":"string"},
+                    "patch_date":{"type":"string"},"language":{"type":"string"},
+                    "format":{"enum":["rar","zip","7z"]},"volume_no":{"type":"integer","minimum":1},
                     "group_name": {"type": "string"},
                     "patch_type": {"type": "string"},
                     "version": {"type": "string"},
@@ -416,7 +425,7 @@ pub fn spec(name: &str) -> Option<ToolSpecView> {
         ),
         "publication.compose" => (
             Risk::Read,
-            "生成 Telegram 发布预览文本（HTML 标题、版本、汉化组、类型、摘要与来源链接）。只生成预览，不发送。",
+            "生成 Telegram 发布预览，标题仅为【汉化组名】游戏标题，版本、平台、语言、更新说明与来源放正文。只预览，不发送。",
             schema_object(
                 json!({
                     "work_title": {"type": "string"},
@@ -425,6 +434,7 @@ pub fn spec(name: &str) -> Option<ToolSpecView> {
                     "applies_to": {"type": "string"},
                     "patch_type": {"type": "string"},
                     "summary": {"type": "string"},
+                    "platform":{"type":"string"}, "language":{"type":"string"},
                     "source_url": {"type": "string"},
                 }),
                 &["work_title", "source_url"],
@@ -432,7 +442,7 @@ pub fn spec(name: &str) -> Option<ToolSpecView> {
         ),
         "plan.submit" => (
             Risk::DbWrite,
-            "提交结构化归档方案。工具会做确定性策略校验（收录范围、来源、哈希、去重、命名、路径），然后写入待审核的补丁项目/版本/归档与人工审核单。这是 Agent 唯一允许的数据库写入边界。",
+            "提交结构化归档方案，校验收录范围、来源、哈希、重复和路径后仅写审核单与审计。批准后才生成正式实体和发布预览。",
             schema_object(
                 json!({
                     "evidence_ids": {"type": "array", "items": {"type": "string"}},
@@ -466,6 +476,7 @@ pub fn spec(name: &str) -> Option<ToolSpecView> {
                             "version": {"type": ["string", "null"]},
                             "applies_to": {"type": ["string", "null"]},
                             "release_vndb_id": {"type": ["string", "null"]},
+                            "platform":{"type":["string","null"]},"language":{"type":["string","null"]},
                             "source_url": {"type": "string"},
                             "content_hash": {"type": "string"},
                         },
@@ -544,6 +555,7 @@ const KNOWN_TOOLS: &[&str] = &[
     "evidence.search",
     "web.fetch",
     "telegram.search",
+    "history.search",
     "nas.scan",
     "skill.load",
     "artifact.download",
@@ -593,7 +605,7 @@ fn name_risk(name: &str) -> Option<Risk> {
 
 /// 可以安全缓存的幂等工具。其余工具每次都重新执行，以反映最新世界状态。
 pub fn is_idempotent(name: &str) -> bool {
-    matches!(name, "plan.submit" | "artifact.download")
+    matches!(name, "artifact.download")
 }
 
 pub fn canonical_json(value: &Value) -> String {
@@ -641,15 +653,16 @@ pub fn idempotency_key(task_id: &str, name: &str, args: &Value) -> String {
 pub struct ToolGateway<'a> {
     pub state: &'a AppState,
     pub task_id: &'a str,
+    pub run_id: &'a str,
     pub profile: PermissionProfile,
     pub cancel: Option<&'a AtomicBool>,
 }
 
 impl<'a> ToolGateway<'a> {
     pub async fn invoke(&self, name: &str, args: Value) -> ToolOutcome {
-        let Some(spec) = spec(name) else {
+        if spec(name).is_none() {
             return ToolOutcome::fail("unknown_tool", format!("未知工具：{name}"));
-        };
+        }
         let risk = name_risk(name).unwrap_or(Risk::Read);
         if !self.profile.allows(risk) {
             return ToolOutcome::fail(
@@ -669,62 +682,75 @@ impl<'a> ToolGateway<'a> {
             return ToolOutcome::fail("invalid_arguments", "工具参数必须是 JSON 对象");
         };
 
-        let idem = is_idempotent(name).then(|| idempotency_key(self.task_id, name, &args));
-        if let Some(key) = idem.as_deref() {
-            if let Ok(Some(stored)) = sqlx::query_scalar::<_, String>(
+        match sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM agent_tasks WHERE id=? AND run_id=? AND state='running')",
+        )
+        .bind(self.task_id)
+        .bind(self.run_id)
+        .fetch_one(&self.state.db)
+        .await
+        {
+            Ok(true) => (),
+            Ok(false) => return ToolOutcome::fail("task_not_running", "运行已结束"),
+            Err(_) => return ToolOutcome::fail("db_error", "无法校验运行状态"),
+        }
+        let idem = is_idempotent(name).then(|| idempotency_key(self.run_id, name, &args));
+        let cached = if let Some(key) = idem.as_deref() {
+            match sqlx::query_scalar::<_, String>(
                 "SELECT result_json FROM tool_idempotency WHERE key=?",
             )
             .bind(key)
             .fetch_optional(&self.state.db)
             .await
             {
-                if let Ok(outcome) = serde_json::from_str::<ToolOutcome>(&stored) {
-                    let mut cached = outcome;
-                    cached.warnings.push("命中幂等缓存，未重复执行".into());
-                    let _ = journal::record_tool_call(
-                        &self.state.db,
-                        self.task_id,
-                        name,
-                        &args,
-                        &cached.as_value(),
-                        cached.ok,
-                        cached.error_code(),
-                        0,
-                        Some(key),
-                    )
-                    .await;
-                    let _ = journal::append_event(
-                        &self.state.db,
-                        self.task_id,
-                        "tool",
-                        &json!({"tool": name, "cached": true, "ok": cached.ok}),
-                    )
-                    .await;
-                    return cached;
-                }
+                Ok(Some(stored)) => match serde_json::from_str::<ToolOutcome>(&stored) {
+                    Ok(out) => Some(out),
+                    Err(_) => return ToolOutcome::fail("db_error", "缓存结果损坏"),
+                },
+                Ok(None) => None,
+                Err(_) => return ToolOutcome::fail("db_error", "读取幂等缓存失败"),
             }
-        }
+        } else {
+            None
+        };
 
         let started = Instant::now();
-        let outcome = execute(self.state, self.task_id, name, &args).await;
+        let cache_hit = cached.is_some();
+        let outcome = if let Some(mut result) = cached {
+            result.warnings.push("命中幂等缓存，未重复执行".into());
+            result
+        } else if name == "plan.submit" {
+            let result = plan::submit(self.state, self.task_id, self.run_id, &args, started).await;
+            // 成功调用已与方案一起记录。失败调用走通用审计。
+            if result.ok {
+                return result;
+            }
+            result
+        } else {
+            execute(self.state, name, &args).await
+        };
         let duration = started.elapsed().as_millis() as u64;
 
-        if outcome.ok {
+        let audit=async {
+        let mut tx=self.state.db.begin_with("BEGIN IMMEDIATE").await?;
+        let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agent_tasks WHERE id=? AND state='running' AND run_id=?)").bind(self.task_id).bind(self.run_id).fetch_one(&mut *tx).await?;
+        if !active {return Err(sqlx::Error::RowNotFound);}
+        if outcome.ok && !cache_hit {
             if let Some(key) = idem.as_deref() {
-                let _ = sqlx::query(
+                sqlx::query(
                     "INSERT OR REPLACE INTO tool_idempotency(key,task_id,tool_name,result_json) VALUES (?,?,?,?)",
                 )
                 .bind(key)
                 .bind(self.task_id)
                 .bind(name)
                 .bind(outcome.as_value().to_string())
-                .execute(&self.state.db)
-                .await;
+                .execute(&mut *tx)
+                .await?;
             }
         }
 
-        let _ = journal::record_tool_call(
-            &self.state.db,
+        journal::record_tool_call(
+            &mut *tx,
             self.task_id,
             name,
             &args,
@@ -734,32 +760,42 @@ impl<'a> ToolGateway<'a> {
             duration,
             idem.as_deref(),
         )
-        .await;
-        let _ = journal::append_event(
-            &self.state.db,
+        .await?;
+        journal::append_event(
+            &mut *tx,
             self.task_id,
             "tool",
             &json!({
                 "tool": name,
-                "risk": spec.risk,
+                "risk": risk.as_str(),"cached":cache_hit,
                 "ok": outcome.ok,
                 "duration_ms": duration,
                 "error_code": outcome.error_code(),
                 "evidence": outcome.evidence,
             }),
         )
-        .await;
-        outcome
+        .await?;
+        tx.commit().await
+        }.await;
+        match audit {
+            Ok(()) => outcome,
+            Err(sqlx::Error::RowNotFound) => ToolOutcome::fail("task_not_running", "运行已结束"),
+            Err(e) => {
+                tracing::error!(%e,"工具审计失败");
+                ToolOutcome::fail("audit_failed", "工具审计失败")
+            }
+        }
     }
 }
 
-async fn execute(state: &AppState, task_id: &str, name: &str, args: &Value) -> ToolOutcome {
+async fn execute(state: &AppState, name: &str, args: &Value) -> ToolOutcome {
     match name {
         "source.list" => evidence::source_list(state).await,
         "source.fetch" => evidence::source_fetch(state, args).await,
         "evidence.search" => evidence::evidence_search(state, args).await,
         "web.fetch" => evidence::web_fetch(state, args).await,
         "telegram.search" => evidence::telegram_search(state, args).await,
+        "history.search" => crate::archive_index::tool(state, args).await,
         "nas.scan" => evidence::nas_scan(state, args).await,
         "skill.load" => evidence::skill_load(state, args).await,
         "artifact.download" => artifacts::download(state, args).await,
@@ -773,7 +809,6 @@ async fn execute(state: &AppState, task_id: &str, name: &str, args: &Value) -> T
         "patch.classify" => matching::classify(args).await,
         "patch.name" => matching::name(args).await,
         "publication.compose" => plan::compose(args).await,
-        "plan.submit" => plan::submit(state, task_id, args).await,
         FINISH => ToolOutcome::ok(json!({"finished": true})),
         _ => ToolOutcome::fail("unknown_tool", format!("未知工具：{name}")),
     }

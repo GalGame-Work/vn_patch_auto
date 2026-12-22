@@ -3,12 +3,12 @@
 
 //! Telegram Desktop 导出导入。
 //!
-//! 导入只写入证据、历史补丁项目/版本与“已发布”记录，用于去重与历史检索；
-//! **绝不重新发送 Telegram 消息**。每条消息按外部 ID 幂等，重复导入只跳过。
+//! 仅保存证据与历史消息。候选是动态查询，人工决定按消息版本追加。
+pub mod links;
 
 use crate::{pipeline, state::AppState};
 use serde_json::{json, Value};
-use uuid::Uuid;
+use std::sync::LazyLock;
 
 pub struct ImportResult {
     pub imported: usize,
@@ -35,6 +35,7 @@ pub async fn import_telegram_export(
     if messages.len() > 5_000 {
         return Err("单次最多导入 5000 条消息".into());
     }
+    let handle = handle.to_ascii_lowercase();
     let channel = format!("@{handle}");
     let source_id = pipeline::ensure_source(
         state,
@@ -50,6 +51,15 @@ pub async fn import_telegram_export(
         imported: 0,
         skipped: 0,
     };
+    let db_error = |e: sqlx::Error| {
+        tracing::error!(%e,"Telegram 导入失败");
+        "历史导入事务失败".to_owned()
+    };
+    let mut tx = state
+        .db
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(db_error)?;
     for message in messages {
         if message
             .get("type")
@@ -70,91 +80,39 @@ pub async fn import_telegram_export(
         let text = exported_text(message.get("text").unwrap_or(&Value::Null));
         let title = first_line(&text).unwrap_or_else(|| format!("Telegram 历史消息 #{message_id}"));
         let post_url = format!("https://t.me/{handle}/{message_id}");
-        let source_url = exported_links(message)
-            .into_iter()
-            .find(|url| {
-                pipeline::validate_public_link(url).is_ok()
-                    && !url.starts_with(&format!("https://t.me/{handle}/"))
-            })
-            .unwrap_or_else(|| post_url.clone());
+        let links = exported_links(message);
         let date = message
             .get("date")
             .and_then(Value::as_str)
             .filter(|date| !date.is_empty())
             .map(str::to_owned);
-        let is_photo = message.get("photo").is_some()
-            || message.get("media_type").and_then(Value::as_str) == Some("photo");
-
-        let ingested = match pipeline::ingest_evidence(
-            state,
+        let ingested = pipeline::ingest_tx(
+            &mut tx,
             &source_id,
             &message_id.to_string(),
             &post_url,
             &title,
             &text,
         )
+        .await?;
+        let raw = message.to_string();
+        let prior: Option<String> = sqlx::query_scalar(
+            "SELECT raw_json FROM telegram_history WHERE evidence_id=? ORDER BY id DESC LIMIT 1",
+        )
+        .bind(&ingested.id)
+        .fetch_optional(&mut *tx)
         .await
-        {
-            Ok(ingested) => ingested,
-            Err(_) => {
-                result.skipped += 1;
-                continue;
-            }
-        };
-        if !ingested.inserted {
+        .map_err(db_error)?;
+        if prior.as_ref() == Some(&raw) {
             result.skipped += 1;
             continue;
         }
 
-        let mut tx = state
-            .db
-            .begin()
-            .await
-            .map_err(|_| "开始导入事务失败".to_owned())?;
-        let project_id = Uuid::new_v4().to_string();
-        sqlx::query(
-            "INSERT INTO patch_projects(id,canonical_name,status,summary) VALUES (?,?,'archived',?)",
-        )
-        .bind(&project_id)
-        .bind(&title)
-        .bind(nonempty(&text))
-        .execute(&mut *tx)
-        .await
-        .map_err(|_| "创建历史补丁项目失败".to_owned())?;
-        let version_id = Uuid::new_v4().to_string();
-        let hash = pipeline::content_hash(&title, &text);
-        sqlx::query(
-            "INSERT INTO patch_versions(id,project_id,version,source_url,content_hash,evidence_id)
-             VALUES (?,?,NULL,?,?,?)",
-        )
-        .bind(&version_id)
-        .bind(&project_id)
-        .bind(&source_url)
-        .bind(&hash)
-        .bind(&ingested.id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|_| "保存历史补丁版本失败".to_owned())?;
-        let record = json!({"imported": true, "has_photo": is_photo});
-        sqlx::query(
-            "INSERT INTO telegram_publications(id,patch_version_id,chat_id,message_id,preview_text,state,response_json,published_at)
-             VALUES (?,?,?,?,?,'published',?,COALESCE(?,strftime('%Y-%m-%dT%H:%M:%fZ','now')))",
-        )
-        .bind(Uuid::new_v4().to_string())
-        .bind(&version_id)
-        .bind(&channel)
-        .bind(message_id)
-        .bind(&title)
-        .bind(record.to_string())
-        .bind(date.as_deref())
-        .execute(&mut *tx)
-        .await
-        .map_err(|_| "保存历史发布记录失败".to_owned())?;
-        tx.commit()
-            .await
-            .map_err(|_| "提交历史导入事务失败".to_owned())?;
+        sqlx::query("INSERT INTO telegram_history(evidence_id,revision,raw_json,original_date,links_json) VALUES(?,?,?,?,?)")
+            .bind(ingested.id).bind(ingested.revision).bind(raw).bind(date).bind(json!(links).to_string()).execute(&mut *tx).await.map_err(db_error)?;
         result.imported += 1;
     }
+    tx.commit().await.map_err(db_error)?;
     Ok(result)
 }
 
@@ -191,34 +149,53 @@ fn first_line(text: &str) -> Option<String> {
 
 fn exported_links(message: &Value) -> Vec<String> {
     let mut candidates = Vec::new();
-    if let Some(entities) = message.get("text_entities").and_then(Value::as_array) {
+    for entities in [
+        message["text_entities"].as_array(),
+        message["text"].as_array(),
+    ]
+    .into_iter()
+    .flatten()
+    {
         for entity in entities {
             if let Some(href) = entity.get("href").and_then(Value::as_str) {
                 candidates.push(href.to_owned());
             }
-            if let Some(text) = entity.get("text").and_then(Value::as_str) {
+            if let Some(text) = entity
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|_| entity["type"] == "link")
+            {
                 candidates.push(text.to_owned());
             }
         }
     }
     if let Some(text) = message.get("text") {
-        let text = exported_text(text);
-        candidates.extend(text.split_whitespace().map(|value| {
-            value
-                .trim_matches(|c: char| {
-                    matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | ',' | '.' | ';')
-                })
-                .to_owned()
-        }));
+        // 只对纯文本补充链接，区分 Markdown 的 ](、地址内成对的括号和紧随括号的说明。
+        static LINK: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(
+                r#"https?://(?:[^\s<>"，。；【】（）()\[\]]|\([^\s()]*\)|\[[^\s\[\]]*\])+"#,
+            )
+            .unwrap()
+        });
+        for part in text
+            .as_array()
+            .map_or_else(|| vec![text], |a| a.iter().collect())
+        {
+            if part["type"] == "link" {
+                continue;
+            }
+            if let Some(plain) = part.as_str().or_else(|| part["text"].as_str()) {
+                candidates.extend(
+                    LINK.find_iter(plain)
+                        .map(|m| m.as_str().trim_end_matches(['.', ',', '?']).to_owned()),
+                );
+            }
+        }
     }
+    candidates.retain(|url| pipeline::validate_public_link(url).is_ok());
+    candidates.sort();
+    candidates.dedup();
     candidates
-        .into_iter()
-        .filter(|value| value.starts_with("https://") || value.starts_with("http://"))
-        .collect()
-}
-
-fn nonempty(text: &str) -> Option<&str> {
-    (!text.trim().is_empty()).then_some(text)
 }
 
 #[cfg(test)]
@@ -240,5 +217,22 @@ mod tests {
         assert!(exported_links(&message)
             .iter()
             .any(|url| url == "https://example.org/patch"));
+    }
+
+    #[test]
+    fn markdown_and_parenthetical_links_stop_before_commentary() {
+        let message = json!({"text":concat!(
+            "github主页：[https://github.com/jyxjyx1234](https://github.com/jyxjyx1234)\n",
+            "使用工具Binary-Patcher (https://github.com/100pangci/Binary-Patcher-Rs)打包生成增量补丁\n",
+            "https://example.org/path_(edition)?page=2（说明）"
+        )});
+        assert_eq!(
+            exported_links(&message),
+            [
+                "https://example.org/path_(edition)?page=2",
+                "https://github.com/100pangci/Binary-Patcher-Rs",
+                "https://github.com/jyxjyx1234"
+            ]
+        );
     }
 }

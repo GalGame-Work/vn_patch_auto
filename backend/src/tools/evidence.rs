@@ -238,13 +238,15 @@ pub async fn web_fetch(_state: &AppState, args: &Value) -> ToolOutcome {
 pub async fn telegram_search(state: &AppState, args: &Value) -> ToolOutcome {
     let limit = opt_i64(args, "limit", 20, 1, 50);
     let mut sql = String::from(
-        "SELECT e.id,e.url,e.title,e.content,e.content_hash,e.fetched_at,s.name AS source_name,s.config_json
-         FROM evidence e JOIN sources s ON s.id=e.source_id WHERE s.kind='telegram'",
+        "SELECT e.id,e.url,e.title,e.content,e.content_hash,e.fetched_at,s.name AS source_name,s.config_json,h.original_date,h.links_json,
+         CASE WHEN json_type(h.raw_json,'$.file_name')='text' THEN json_extract(h.raw_json,'$.file_name') END attachment_name,
+         CASE WHEN json_type(h.raw_json,'$.reply_to_message_id')='integer' THEN json_extract(h.raw_json,'$.reply_to_message_id') END reply_to
+         FROM evidence e JOIN sources s ON s.id=e.source_id LEFT JOIN telegram_history h ON h.id=(SELECT max(id) FROM telegram_history WHERE evidence_id=e.id) WHERE s.kind='telegram'",
     );
     let query = opt_str(args, "query");
     let channel = opt_str(args, "channel");
     if query.is_some() {
-        sql.push_str(" AND (e.title LIKE ? COLLATE NOCASE OR e.content LIKE ? COLLATE NOCASE)");
+        sql.push_str(" AND (e.title LIKE ? COLLATE NOCASE OR e.content LIKE ? COLLATE NOCASE OR attachment_name LIKE ? COLLATE NOCASE)");
     }
     if channel.is_some() {
         sql.push_str(" AND (s.config_json LIKE ? COLLATE NOCASE OR s.name LIKE ? COLLATE NOCASE)");
@@ -253,7 +255,10 @@ pub async fn telegram_search(state: &AppState, args: &Value) -> ToolOutcome {
     let mut builder = sqlx::query(&sql);
     if let Some(query) = &query {
         let pattern = format!("%{}%", query);
-        builder = builder.bind(pattern.clone()).bind(pattern);
+        builder = builder
+            .bind(pattern.clone())
+            .bind(pattern.clone())
+            .bind(pattern);
     }
     if let Some(channel) = &channel {
         let handle = channel.trim().trim_start_matches('@');
@@ -273,8 +278,12 @@ pub async fn telegram_search(state: &AppState, args: &Value) -> ToolOutcome {
                 "url": row.get::<String, _>("url"),
                 "title": row.get::<String, _>("title"),
                 "text": truncate(&row.get::<String, _>("content"), 4000),
+                "attachment_name": row.get::<Option<&str>, _>("attachment_name").map(|name|truncate(name, 1000)),
+                "reply_to_message_id": row.get::<Option<i64>, _>("reply_to"),
                 "content_hash": row.get::<String, _>("content_hash"),
-                "date": row.get::<String, _>("fetched_at"),
+                "date": row.get::<Option<String>, _>("original_date"),
+                "fetched_at":row.get::<String,_>("fetched_at"),
+                "links":row.get::<Option<&str>,_>("links_json").and_then(|s|serde_json::from_str::<Value>(s).ok()),
             })
         })
         .collect();

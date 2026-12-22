@@ -5,7 +5,7 @@ License terms: https://www.mozilla.org/MPL/2.0/
 
 <script lang="ts">
   import { page } from '$app/state';
-  import AdminTokenPanel from '$components/AdminTokenPanel.svelte';
+  import AdminTokenPanel from '#lib/components/AdminTokenPanel.svelte';
 
   let { children } = $props();
 
@@ -17,7 +17,8 @@ License terms: https://www.mozilla.org/MPL/2.0/
     { href: '/admin/games', label: '作品', exact: false },
     { href: '/admin/patches', label: '补丁', exact: false },
     { href: '/admin/sources', label: '数据源', exact: false },
-    { href: '/admin/import', label: '历史导入', exact: false }
+    { href: '/admin/history', label: '历史清单', exact: false },
+    { href: '/admin/import', label: '频道历史', exact: false }
   ];
 
   const isActive = (href: string, exact: boolean): boolean => {
@@ -31,7 +32,7 @@ License terms: https://www.mozilla.org/MPL/2.0/
   <aside class="admin-side">
     <nav class="side-nav" aria-label="管理后台导航">
       {#each links as link}
-        <a href={link.href} class:active={isActive(link.href, link.exact)}>{link.label}</a>
+        <a href={link.href} class={{ active: isActive(link.href, link.exact) }}>{link.label}</a>
       {/each}
     </nav>
     <p class="side-note muted small">

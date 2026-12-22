@@ -2,6 +2,7 @@
 // License terms: https://www.mozilla.org/MPL/2.0/
 
 mod agent;
+mod archive_index;
 mod config;
 mod history;
 mod mcp;
@@ -72,7 +73,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             cfg.agent.runtime.as_str()
         );
     }
-    agent::engine::start(&state);
+    agent::engine::recover(&state).await?;
     worker::start(state.clone());
 
     let address = format!("{}:{}", cfg.host, cfg.port);

@@ -4,7 +4,7 @@ License terms: https://www.mozilla.org/MPL/2.0/
 -->
 
 <script lang="ts">
-  import type { GameItem } from '$lib/types';
+  import type { GameItem } from '#lib/types.ts';
 
   interface Props {
     game: GameItem;

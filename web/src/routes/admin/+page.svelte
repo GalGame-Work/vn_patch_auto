@@ -5,13 +5,13 @@ License terms: https://www.mozilla.org/MPL/2.0/
 
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { getSources, getStats } from '$lib/api';
-  import { aiStatus, normalizeSource, normalizeStats, pickArray } from '$lib/normalize';
-  import { createResource } from '$lib/resource.svelte';
-  import EmptyState from '$components/EmptyState.svelte';
-  import Loading from '$components/Loading.svelte';
-  import StatCard from '$components/StatCard.svelte';
-  import StatusMessage from '$components/StatusMessage.svelte';
+  import { getSources, getStats } from '#lib/api.ts';
+  import { aiStatus, normalizeSource, normalizeStats, pickArray } from '#lib/normalize.ts';
+  import { createResource } from '#lib/resource.svelte.ts';
+  import EmptyState from '#lib/components/EmptyState.svelte';
+  import Loading from '#lib/components/Loading.svelte';
+  import StatCard from '#lib/components/StatCard.svelte';
+  import StatusMessage from '#lib/components/StatusMessage.svelte';
 
   const statsResource = createResource(async () => normalizeStats(await getStats()));
   const sourcesResource = createResource(async () => pickArray(await getSources()).map(normalizeSource));
@@ -93,7 +93,7 @@ License terms: https://www.mozilla.org/MPL/2.0/
     <div class="status-list">
       <div class="status-row">
         <span class="status-label">Agent 运行时</span>
-        <span class="badge" class:badge-off={ai === 'missing'}>{stats?.runtime || aiLabel}</span>
+        <span class={['badge', { 'badge-off': ai === 'missing' }]}>{stats?.runtime || aiLabel}</span>
       </div>
       <div class="status-row">
         <span class="status-label">数据源数量</span>
@@ -134,7 +134,7 @@ License terms: https://www.mozilla.org/MPL/2.0/
               {source.name}
               {#if source.isAI}<span class="badge badge-ai">AI</span>{/if}
             </span>
-            <span class="badge" class:badge-off={source.enabled === false}>
+            <span class={['badge', { 'badge-off': source.enabled === false }]}>
               {source.enabled === null ? '状态未知' : source.enabled ? '已启用' : '未启用'}
             </span>
             {#if source.status}<span class="muted small">{source.status}</span>{/if}

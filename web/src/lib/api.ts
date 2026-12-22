@@ -154,7 +154,7 @@ export const submitPatch = (payload: SubmissionPayload) =>
 
 export const getStats = () => apiRequest<unknown>('/api/stats', { admin: true });
 
-export const getReviewQueue = () => apiRequest<unknown>('/api/reviews', { admin: true });
+export const getReviewQueue = () => apiRequest<unknown>('/api/reviews', { admin: true, query: { state: 'pending' } });
 
 export const getSources = () => apiRequest<unknown>('/api/sources', { admin: true });
 
@@ -177,12 +177,6 @@ export const createSource = (payload: SourceCreatePayload) =>
 
 // 预留：后端已实现但前端暂无对应界面，供后续页面接入。
 export const getJobs = () => apiRequest<unknown>('/api/jobs', { admin: true });
-
-export const publishItem = (id: string) =>
-  apiRequest<{ published: boolean; updated_existing?: boolean; message_id: number }>(
-    `/api/publish/${encodeURIComponent(id)}`,
-    { method: 'POST', admin: true }
-  );
 
 // ---- Agent 工作台 ----
 

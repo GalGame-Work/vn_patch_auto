@@ -43,7 +43,7 @@ impl OpenCodeRuntime {
     }
 
     fn mcp_url(&self, ctx: &AgentContext<'_>) -> Result<String, RuntimeError> {
-        let token = ctx.state.cfg.mcp_token.as_deref().ok_or_else(|| {
+        ctx.state.cfg.mcp_token.as_deref().ok_or_else(|| {
             RuntimeError::new(
                 "mcp_token_not_configured",
                 "OpenCode 适配器需要 AGENT_MCP_TOKEN 才能把工具调用回传给 Rust",
@@ -57,7 +57,6 @@ impl OpenCodeRuntime {
             };
             format!("http://{host}:{}", ctx.state.cfg.port)
         });
-        let _ = token;
         Ok(format!(
             "{}/api/mcp/{}",
             base.trim_end_matches('/'),
@@ -145,13 +144,13 @@ impl OpenCodeRuntime {
     async fn register_mcp(&self, ctx: &AgentContext<'_>) -> Result<(), RuntimeError> {
         let url = self.mcp_url(ctx)?;
         let token = ctx.state.cfg.mcp_token.clone().unwrap_or_default();
-        let name = mcp_server_name(ctx.task_id);
+        let name = mcp_server_name(ctx.run_id);
         let body = json!({
             "config": {
                 "type": "remote",
                 "url": url,
                 "codemode": false,
-                "headers": { "Authorization": format!("Bearer {token}") },
+                "headers": { "Authorization": format!("Bearer {token}"), "X-Run-Id": ctx.run_id },
                 "timeout": {
                     "startup": 10000,
                     "catalog": 10000,
@@ -164,9 +163,7 @@ impl OpenCodeRuntime {
         self.ensure_mcp_usable(ctx, &name).await
     }
 
-    /// 注册后确认 MCP 没有进入失败状态。pending/connecting 时允许继续：
-    /// 会话权限已经拒绝全部内置工具，MCP 不可用只会得到“没有工具”，
-    /// 不会退化为默认的 Shell/写文件能力。
+    /// 仅在连接完成后开始会话。失败或超时都不能退回到内置工具。
     async fn ensure_mcp_usable(
         &self,
         ctx: &AgentContext<'_>,
@@ -204,7 +201,7 @@ impl OpenCodeRuntime {
                 ));
             }
             if Instant::now() >= deadline {
-                let _ = journal::append_event(
+                journal::append_event(
                     &ctx.state.db,
                     ctx.task_id,
                     "warning",
@@ -215,8 +212,12 @@ impl OpenCodeRuntime {
                         "status": kind
                     }),
                 )
-                .await;
-                return Ok(());
+                .await
+                .map_err(|e| RuntimeError::new("db_error", e.to_string()))?;
+                return Err(RuntimeError::new(
+                    "opencode_mcp_timeout",
+                    "MCP 工具连接超时",
+                ));
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
@@ -237,15 +238,7 @@ impl OpenCodeRuntime {
     }
 
     fn model_ref(&self, ctx: &AgentContext<'_>) -> Result<Value, RuntimeError> {
-        let model = ctx
-            .state
-            .cfg
-            .agent
-            .opencode
-            .model
-            .clone()
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| ctx.request.model.clone());
+        let model = &ctx.request.model;
         let (provider, model_id) = model.split_once('/').ok_or_else(|| {
             RuntimeError::new(
                 "opencode_model_invalid",
@@ -256,7 +249,7 @@ impl OpenCodeRuntime {
     }
 
     async fn create_session(&self, ctx: &AgentContext<'_>) -> Result<String, RuntimeError> {
-        let name = mcp_server_name(ctx.task_id);
+        let name = mcp_server_name(ctx.run_id);
         let opencode = &ctx.state.cfg.agent.opencode;
         let mut body = json!({
             "title": format!("vn_patch task {}", ctx.task_id),
@@ -330,26 +323,28 @@ impl OpenCodeRuntime {
     }
 
     async fn interrupt(&self, ctx: &AgentContext<'_>, session_id: &str) {
-        let _ = self
+        if let Err(e) = self
             .request(
                 ctx,
                 "POST",
                 &format!("/session/{session_id}/interrupt"),
                 None,
             )
-            .await;
+            .await
+        {
+            tracing::warn!(session_id, "中止 OpenCode 会话失败：{}", e.message);
+        }
     }
 
-    async fn pending_review(&self, ctx: &AgentContext<'_>) -> bool {
-        sqlx::query_scalar::<_, String>(
-            "SELECT id FROM agent_reviews WHERE task_id=? AND state='pending' LIMIT 1",
+    async fn pending_review(&self, ctx: &AgentContext<'_>) -> Result<bool, RuntimeError> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM agent_reviews r JOIN agent_tasks t ON r.task_id=t.id WHERE r.task_id=? AND t.run_id=? AND r.state='pending')",
         )
         .bind(ctx.task_id)
-        .fetch_optional(&ctx.state.db)
+        .bind(ctx.run_id)
+        .fetch_one(&ctx.state.db)
         .await
-        .ok()
-        .flatten()
-        .is_some()
+        .map_err(|e|RuntimeError::new("db_error",e.to_string()))
     }
 
     async fn poll(
@@ -374,9 +369,9 @@ impl OpenCodeRuntime {
             }
             // plan.submit 只提交待审核方案；一旦产生审核单，立即停止会话，
             // 避免模型在等待人工决策前继续消耗预算。
-            if self.pending_review(ctx).await {
+            if self.pending_review(ctx).await? {
                 self.interrupt(ctx, session_id).await;
-                let messages = self.messages(ctx, session_id).await.unwrap_or_default();
+                let messages = self.messages(ctx, session_id).await?;
                 return Ok(RuntimeOutcome {
                     status: "needs_review".into(),
                     summary: last_assistant_text(&messages)
@@ -397,16 +392,13 @@ impl OpenCodeRuntime {
                 .get("outcome")
                 .and_then(Value::as_str)
                 .unwrap_or("failed");
-            let info = self
-                .session_info(ctx, session_id)
-                .await
-                .unwrap_or_else(|_| json!({}));
+            let info = self.session_info(ctx, session_id).await?;
             let usage = usage_from_session(&info, &messages);
             let final_text = last_assistant_text(&messages);
             let summary = final_text
                 .clone()
                 .unwrap_or_else(|| "OpenCode 会话结束".into());
-            let _ = journal::append_event(
+            journal::append_event(
                 &ctx.state.db,
                 ctx.task_id,
                 "model",
@@ -418,14 +410,15 @@ impl OpenCodeRuntime {
                     "usage": usage
                 }),
             )
-            .await;
+            .await
+            .map_err(|e| RuntimeError::new("db_error", e.to_string()))?;
             if outcome != "succeeded" {
                 let error = idle
                     .get("error")
                     .and_then(|error| error.get("message"))
                     .and_then(Value::as_str)
                     .unwrap_or("OpenCode 会话失败");
-                if self.pending_review(ctx).await {
+                if self.pending_review(ctx).await? {
                     return Ok(RuntimeOutcome {
                         status: "needs_review".into(),
                         summary,
@@ -462,8 +455,8 @@ impl AgentRuntime for OpenCodeRuntime {
             ));
         }
         self.register_mcp(&ctx).await?;
-        let name = mcp_server_name(ctx.task_id);
-        let _ = journal::append_event(
+        let name = mcp_server_name(ctx.run_id);
+        journal::append_event(
             &ctx.state.db,
             ctx.task_id,
             "system",
@@ -474,7 +467,8 @@ impl AgentRuntime for OpenCodeRuntime {
                 "builtin_tools": "deny"
             }),
         )
-        .await;
+        .await
+        .map_err(|e| RuntimeError::new("db_error", e.to_string()))?;
         let session_id = self.create_session(&ctx).await?;
         self.prompt(&ctx, &session_id).await?;
         self.poll(&ctx, &session_id).await

@@ -4,7 +4,7 @@ License terms: https://www.mozilla.org/MPL/2.0/
 -->
 
 <script lang="ts">
-  import { clearAdminToken, getAdminToken, hasAdminToken, setAdminToken } from '$lib/adminAuth.svelte';
+  import { clearAdminToken, getAdminToken, hasAdminToken, setAdminToken } from '#lib/adminAuth.svelte.ts';
 
   let open = $state(false);
   let draft = $state('');
@@ -35,7 +35,7 @@ License terms: https://www.mozilla.org/MPL/2.0/
   <div class="row">
     <button type="button" class="btn btn-ghost btn-sm" aria-expanded={open} aria-controls="admin-token-form" onclick={() => (open = !open)}>
       管理员令牌
-      <span class="badge" class:badge-off={!saved}>{saved ? '已设置' : '未设置'}</span>
+      <span class={['badge', { 'badge-off': !saved }]}>{saved ? '已设置' : '未设置'}</span>
     </button>
     {#if saved}
       <button type="button" class="btn btn-ghost btn-sm" onclick={clear}>清除令牌</button>

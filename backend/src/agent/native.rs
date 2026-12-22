@@ -140,6 +140,7 @@ impl AgentRuntime for NativeRuntime {
         let gateway = ToolGateway {
             state: ctx.state,
             task_id: ctx.task_id,
+            run_id: ctx.run_id,
             profile: ctx.profile.clone(),
             cancel: Some(&ctx.cancel),
         };
@@ -190,8 +191,7 @@ impl AgentRuntime for NativeRuntime {
             let reply = complete(&ctx, &messages, &tools).await?;
             step += 1;
             usage.merge(&reply.usage);
-            usage.model_calls += 1;
-            journal::set_step(&ctx.state.db, ctx.task_id, step as i64)
+            journal::set_step(&ctx.state.db, ctx.task_id, ctx.run_id, step as i64)
                 .await
                 .map_err(|_| RuntimeError::new("db_error", "写入任务步骤失败"))?;
             let calls_json = reply
@@ -206,7 +206,7 @@ impl AgentRuntime for NativeRuntime {
                     })
                 })
                 .collect::<Vec<_>>();
-            let _ = journal::model_step(
+            journal::model_step(
                 &ctx.state.db,
                 ctx.task_id,
                 reply.content.as_deref(),
@@ -217,7 +217,8 @@ impl AgentRuntime for NativeRuntime {
                     "total_tokens": reply.usage.total_tokens,
                 }),
             )
-            .await;
+            .await
+            .map_err(|e| RuntimeError::new("db_error", e.to_string()))?;
 
             if reply.finish_reason.as_deref() == Some("length") {
                 warn!(task_id = %ctx.task_id, "模型输出触达长度上限，结果可能被截断");
@@ -281,15 +282,8 @@ impl AgentRuntime for NativeRuntime {
                         .unwrap_or("Agent 未提供总结")
                         .trim()
                         .to_owned();
-                    let (db_status, review_id) = finish_status(ctx.state, ctx.task_id).await;
-                    let final_status = if db_status == "needs_review"
-                        && !matches!(status.as_str(), "blocked" | "rejected")
-                    {
-                        "needs_review".to_owned()
-                    } else {
-                        normalize_status(&status)
-                    };
-                    let _ = review_id;
+                    // 审核单的存在性由引擎在提交结果的写事务中判定。
+                    let final_status = normalize_status(&status);
                     usage.steps = step as u64;
                     usage.tool_calls = tool_count as u64;
                     return Ok(RuntimeOutcome {
@@ -337,7 +331,7 @@ impl AgentRuntime for NativeRuntime {
                             "retryable": true
                         }
                     });
-                    let _ = journal::record_tool_call(
+                    journal::record_tool_call(
                         &ctx.state.db,
                         ctx.task_id,
                         &invocation.name,
@@ -348,7 +342,8 @@ impl AgentRuntime for NativeRuntime {
                         0,
                         None,
                     )
-                    .await;
+                    .await
+                    .map_err(|e| RuntimeError::new("db_error", e.to_string()))?;
                     failure
                 } else {
                     gateway
@@ -410,32 +405,19 @@ fn compact_tool_result(value: &Value, limit: usize) -> String {
 }
 
 async fn check_control(ctx: &AgentContext<'_>) -> Result<(), RuntimeError> {
-    let state: Option<String> = sqlx::query_scalar("SELECT state FROM agent_tasks WHERE id=?")
-        .bind(ctx.task_id)
-        .fetch_optional(&ctx.state.db)
-        .await
-        .map_err(|_| RuntimeError::new("db_error", "读取任务状态失败"))?;
+    let state: Option<String> =
+        sqlx::query_scalar("SELECT state FROM agent_tasks WHERE id=? AND run_id=?")
+            .bind(ctx.task_id)
+            .bind(ctx.run_id)
+            .fetch_optional(&ctx.state.db)
+            .await
+            .map_err(|_| RuntimeError::new("db_error", "读取任务状态失败"))?;
     match state.as_deref() {
         Some("paused") => Err(RuntimeError::new("paused", "任务已暂停")),
         Some("cancelled") => Err(RuntimeError::new("cancelled", "任务已取消")),
         Some("failed") | Some("rejected") => Err(RuntimeError::new("cancelled", "任务已终止")),
         Some(_) => Ok(()),
         None => Err(RuntimeError::new("task_not_found", "任务不存在")),
-    }
-}
-
-async fn finish_status(state: &crate::state::AppState, task_id: &str) -> (String, Option<String>) {
-    let review: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM agent_reviews WHERE task_id=? AND state='pending' LIMIT 1",
-    )
-    .bind(task_id)
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten();
-    match review {
-        Some(_) => ("needs_review".into(), review),
-        None => ("completed".into(), None),
     }
 }
 
