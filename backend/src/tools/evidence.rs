@@ -238,8 +238,8 @@ pub async fn web_fetch(_state: &AppState, args: &Value) -> ToolOutcome {
 pub async fn telegram_search(state: &AppState, args: &Value) -> ToolOutcome {
     let limit = opt_i64(args, "limit", 20, 1, 50);
     let mut sql = String::from(
-        "SELECT e.id,e.url,e.title,e.content,e.content_hash,e.fetched_at,s.name AS source_name,s.config_json
-         FROM evidence e JOIN sources s ON s.id=e.source_id WHERE s.kind='telegram'",
+        "SELECT e.id,e.url,e.title,e.content,e.content_hash,e.fetched_at,s.name AS source_name,s.config_json,h.original_date,h.links_json
+         FROM evidence e JOIN sources s ON s.id=e.source_id LEFT JOIN telegram_history h ON h.id=(SELECT max(id) FROM telegram_history WHERE evidence_id=e.id) WHERE s.kind='telegram'",
     );
     let query = opt_str(args, "query");
     let channel = opt_str(args, "channel");
@@ -274,7 +274,9 @@ pub async fn telegram_search(state: &AppState, args: &Value) -> ToolOutcome {
                 "title": row.get::<String, _>("title"),
                 "text": truncate(&row.get::<String, _>("content"), 4000),
                 "content_hash": row.get::<String, _>("content_hash"),
-                "date": row.get::<String, _>("fetched_at"),
+                "date": row.get::<Option<String>, _>("original_date"),
+                "fetched_at":row.get::<String,_>("fetched_at"),
+                "links":row.get::<Option<&str>,_>("links_json").and_then(|s|serde_json::from_str::<Value>(s).ok()),
             })
         })
         .collect();

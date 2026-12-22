@@ -608,7 +608,7 @@ pub async fn list_publications(state: &AppState, limit: i64) -> Result<Vec<Value
                 tp.state,tp.created_at,tp.published_at,p.canonical_name,
                 COALESCE(w.chinese_title,w.original_title,w.english_title,p.canonical_name) AS work_title
          FROM telegram_publications tp
-         JOIN patch_versions v ON v.id=tp.patch_version_id
+         JOIN patch_versions v ON v.id=tp.patch_version_id AND v.visible=1
          JOIN patch_projects p ON p.id=v.project_id
          LEFT JOIN works w ON w.id=p.work_id
          ORDER BY tp.created_at DESC LIMIT ?",

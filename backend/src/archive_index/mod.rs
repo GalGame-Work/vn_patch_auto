@@ -20,7 +20,7 @@ use sqlx::{Row, SqlitePool};
 use std::collections::{BTreeMap, HashSet};
 
 pub type Error = (StatusCode, Json<Value>);
-fn bad(message: &str) -> Error {
+pub fn bad(message: &str) -> Error {
     (StatusCode::BAD_REQUEST, Json(json!({"error":message})))
 }
 pub fn db_error(error: sqlx::Error) -> Error {
