@@ -52,6 +52,9 @@ pub fn router(state: AppState) -> Router {
         .route("/tools", get(tool_specs))
         .route("/agent/config", get(agent_config))
         .route("/import/telegram", post(import_telegram))
+        .route("/history/import", post(crate::archive_index::import))
+        .route("/history/batches", get(crate::archive_index::batches))
+        .route("/history/entries", get(crate::archive_index::entries))
         // 兼容旧前端路由。
         .route("/review", get(reviews_legacy))
         .route("/review/{id}/approve", post(approve_review))

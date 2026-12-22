@@ -259,6 +259,11 @@ pub fn spec(name: &str) -> Option<ToolSpecView> {
                 &["url"],
             ),
         ),
+        "history.search" => (
+            Risk::Read,
+            "检索历史清单的作品、补丁、版本与分卷。仅返回线索，不能推断文件存在、内容相同、已审核或已发布。",
+            schema_object(json!({"q":{"type":"string"},"vndb_id":{"type":"string"},"version":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":10},"offset":{"type":"integer","minimum":0}}),&[]),
+        ),
         "telegram.search" => (
             Risk::Read,
             "在已导入的 Telegram 历史记录中检索补丁消息与附件链接。不会访问 Telegram 实时接口，也不会发布消息。",
@@ -544,6 +549,7 @@ const KNOWN_TOOLS: &[&str] = &[
     "evidence.search",
     "web.fetch",
     "telegram.search",
+    "history.search",
     "nas.scan",
     "skill.load",
     "artifact.download",
@@ -788,6 +794,7 @@ async fn execute(state: &AppState, name: &str, args: &Value) -> ToolOutcome {
         "evidence.search" => evidence::evidence_search(state, args).await,
         "web.fetch" => evidence::web_fetch(state, args).await,
         "telegram.search" => evidence::telegram_search(state, args).await,
+        "history.search" => crate::archive_index::tool(state, args).await,
         "nas.scan" => evidence::nas_scan(state, args).await,
         "skill.load" => evidence::skill_load(state, args).await,
         "artifact.download" => artifacts::download(state, args).await,

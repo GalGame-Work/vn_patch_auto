@@ -2,6 +2,7 @@
 // License terms: https://www.mozilla.org/MPL/2.0/
 
 mod agent;
+mod archive_index;
 mod config;
 mod history;
 mod mcp;
