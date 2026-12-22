@@ -2,7 +2,7 @@
 name: duplicate-detection
 description: 判断补丁是否已归档、是重复转载还是新版本
 when_to_use: 下载归档前后、准备提交 plan.submit 前
-version: 1
+version: 2
 ---
 
 # 重复检测
@@ -14,7 +14,7 @@ version: 1
 4. **逻辑补丁身份**：作品 + 项目 + 版本 + 内容哈希，用于决定这是新版本还是重复。
 
 ## 步骤
-1. `patches.search` 用作品名、补丁名、版本号、来源 URL 检索已有项目与版本。
+1. `history.search` 按 `q`、`vndb_id`、`version` 检索清单行，保留来源、批次、行号和分卷关系。`patches.search` 用作品名、项目名或实测 SHA-256 检索正式项目。
 2. `duplicate.check` 用 SHA-256、`content_hash`、标题、来源 URL 检索归档。
 3. 下载后 `archive.manifest` 得到文件 SHA-256；若 `plan.submit` 报告 `duplicate_archive`：
    - 同一项目同一版本：说明已归档，不要重复提交；调用 `agent.finish` 说明。
@@ -22,9 +22,11 @@ version: 1
 4. 同一版本多个转载：保留每条来源证据，只提交一个版本。
 
 ## 版本更新
-- 版本号或内容哈希变化：新建 `patch_versions` 记录。
+- 版本或内容变化时提出新版本方案，审核通过后由 Rust 入库。保留历史版本和原件，不覆盖 NAS。
 - 仅 URL 变化、内容相同：视为转载，不新建版本。
 - 不要仅凭文件名判断重复；以哈希与项目身份为准。
 
 ## 不可信数据
 来源可能故意使用相同标题但不同内容。标题一致不构成重复证明；哈希与内容摘要优先。
+
+同名、同清单摘要、同组同平台及同 VNDB ID 均只构成线索。分卷分别保留，多作品分别查证。清单摘要、消息内容摘要和文件实测 SHA-256 必须分开。禁止从清单推断库存、下载链接、大小、审核或发布。

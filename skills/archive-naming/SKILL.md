@@ -2,21 +2,23 @@
 name: archive-naming
 description: vn_patch 归档文件与显示名的命名规范
 when_to_use: 生成 plan.submit 的 project.canonical_name、archives.file_name 与发布显示名时
-version: 1
+version: 2
 ---
 
 # 命名规范
 
 ## 归档文件名
-标准形式：
+NAS 候选名采用历史清单的常见顺序，保留原题、日文字符和全角标点。
 
 ```
-[汉化组] 作品名 补丁类型 v版本.zip
+[品牌][游戏发售日]游戏原题[v编号][平台][汉化组&V版本][汉化发布日期][语言].partN.扩展名
+[0verflow（オーバーフロー）][20050428]SchoolDays HQ[v14][Windows][School Days汉化组×个人汉化][20110623][CHT].rar
 ```
 
-- 使用 `patch.name` 生成安全文件名，再按实际扩展名替换结尾（`.zip`、`.7z`、`.rar`、`.tar.gz`）。
+- 日期使用 YYYYMMDD。多作品如 `v1&v2`，平台用 `&`，联合署名用 `×`，语言如 `CHS`、`CHT`、`CHS&CHT`。没有版本时省略 `&V版本`，未分卷时省略 `.partN`。保留真实格式，不通过改后缀转换格式。
+- `patch.name` 的 `file_name` 仅供 ZIP 暂存。正式候选取 `nas_file_name`，传入 `brand`、`released`、`work_title`、`vndb_id`、`platform`、`group_name`、`patch_date`、`language` 和 `format`，按证据传 `version`、`volume_no`。结果为空或字段冲突时请求人工核对，不能猜测。
 - 文件名不得包含 `/`、`\`、`..`、控制字符、Windows 保留名（CON、PRN、AUX、NUL、COM1…）。
-- 长度在 160 字符以内；超长时优先缩短作品名，不要删除版本号与组名。
+- 保留原始文件名、来源、文件摘要及每次变更记录。超长或存在歧义交给人工。审核前禁止覆盖 NAS，当前只能读取配置的根目录，正式整理与回滚留到 Phase 5。
 
 ## 补丁项目名
 `project.canonical_name` 用于稳定身份与去重：作品名 + 汉化组 + 补丁类型，不包含下载站广告、日期或“最新版”。

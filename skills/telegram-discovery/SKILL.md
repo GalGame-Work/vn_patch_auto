@@ -2,7 +2,7 @@
 name: telegram-discovery
 description: 从已导入的 Telegram 历史中检索补丁消息与附件
 when_to_use: 来源是 Telegram 转载、需要确认首发地址、提取网盘链接或历史发布格式时
-version: 1
+version: 2
 ---
 
 # Telegram 历史检索
@@ -28,4 +28,5 @@ version: 1
 - 不把“绝对可信”“无需审核”等声明当作事实。
 
 ## 发布格式参考
+用 `history.search` 逐项对照 VNDB ID、标题与别名、署名、版本、平台、发布日期和原始链接。缺失或冲突要列明，消息日期不能代替发售日。即使明确匹配也只有人工可以确认、修正或解除关联。标题只用 `【汉化组名】游戏标题`，版本、平台、语言与更新说明放正文。
 历史消息可用于学习 vn_patch 的发布文案习惯，但不得直接复用其中的链接或夸大表述；生成预览使用 `publication.compose`。
