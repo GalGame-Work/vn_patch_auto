@@ -7,7 +7,8 @@
 //! 事务内保存方案和工具日志。作品、项目、版本与归档在审核通过时才写入。
 //! 模型自报的 confidence 只记录、不参与发布决策。
 
-use super::{artifacts::safe_entry_path, matching, new_id, opt_str, ToolOutcome};
+use super::{matching, new_id, opt_str, ToolOutcome};
+use crate::quarantine::{gate, identify::safe_entry_path};
 use crate::{
     models::{ArchivePlan, ClassificationPlan},
     net,
@@ -15,7 +16,6 @@ use crate::{
 };
 use serde_json::{json, Value};
 use sqlx::{Row, Sqlite, Transaction};
-use std::path::Path;
 
 const ALLOWED_PATCH_TYPES: &[&str] = &["full_text", "interface", "partial", "integrated", "other"];
 const MAX_ARCHIVES: usize = 20;
@@ -114,15 +114,15 @@ async fn submit_inner(
         ));
     }
 
-    let entries: Vec<String> =
-        plan.archives
-            .iter()
-            .flat_map(|archive| {
-                archive.entries.iter().filter_map(|entry| {
-                    entry.get("path").and_then(Value::as_str).map(str::to_owned)
-                })
-            })
-            .collect();
+    let mut tx = state
+        .db
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(db_error)?;
+    let entries = gate::check(state, &mut tx, task_id, &mut plan.archives)
+        .await
+        .map_err(|e| ToolOutcome::fail("artifact_blocked", e.to_string()))?;
+    validate_plan(&plan)?;
     let signal_title = plan.project.canonical_name.clone();
     let signal_text = format!(
         "{}\n{}\n{}",
@@ -157,49 +157,12 @@ async fn submit_inner(
         ));
     }
 
-    // 归档文件必须先落在沙箱内，并校验哈希；未提供哈希时以实际文件为准。
     let mut hashes = std::collections::HashSet::new();
-    for archive in &mut plan.archives {
-        let path = state
-            .sandbox
-            .resolve_read(&archive.storage_path)
-            .map_err(|error| {
-                ToolOutcome::fail(
-                    "invalid_archive_path",
-                    format!("归档路径 {} 无效：{error}", archive.storage_path),
-                )
-            })?;
-        if !path.is_file() {
-            return Err(ToolOutcome::fail(
-                "invalid_archive_path",
-                format!("归档文件不存在：{}", archive.storage_path),
-            ));
-        }
-        let actual_hash = file_sha256(&path)
-            .map_err(|_| ToolOutcome::fail("archive_hash_failed", "无法计算归档文件 SHA-256"))?;
-        if let Some(expected) = &archive.sha256 {
-            if !expected.eq_ignore_ascii_case(&actual_hash) {
-                return Err(ToolOutcome::fail_details(
-                    "archive_hash_mismatch",
-                    "声明的 SHA-256 与实际文件不一致",
-                    false,
-                    json!({"expected": expected, "actual": actual_hash, "path": archive.storage_path}),
-                ));
-            }
-        }
-        archive.size_bytes = std::fs::metadata(&path)
-            .map_err(|_| ToolOutcome::fail("metadata_error", "读取文件大小失败"))?
-            .len() as i64;
-        if !hashes.insert(actual_hash.clone()) {
+    for a in &plan.archives {
+        if !hashes.insert(a.sha256.clone().unwrap()) {
             return Err(ToolOutcome::fail("duplicate_archive", "方案内归档重复"));
         }
-        archive.sha256 = Some(actual_hash);
     }
-    let mut tx = state
-        .db
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_error)?;
     let valid: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM agent_tasks WHERE id=? AND run_id=? AND state='running')",
     )
@@ -236,7 +199,7 @@ async fn submit_inner(
             ));
         }
     }
-    let snapshot = json!({"schema":"vn_patch_archive_plan/2","evidence_ids":plan.evidence_ids,"revisions":revisions,"planned_plan":args,"normalized":plan,"policy":{"checked":true,"auto_publish_eligible":false,"model_confidence":plan.confidence}});
+    let snapshot = json!({"schema":"vn_patch_archive_plan/3","evidence_ids":plan.evidence_ids,"revisions":revisions,"planned_plan":args,"normalized":plan,"policy":{"checked":true,"auto_publish_eligible":false,"model_confidence":plan.confidence}});
     let review_id = new_id();
     sqlx::query("INSERT INTO agent_reviews(id,task_id,plan_json) VALUES (?,?,?)")
         .bind(&review_id)
@@ -285,11 +248,16 @@ fn db_error(error: sqlx::Error) -> ToolOutcome {
 pub async fn materialize(
     state: &AppState,
     tx: &mut Transaction<'_, Sqlite>,
+    task_id: &str,
     snapshot: &mut Value,
 ) -> Result<(), ToolOutcome> {
-    let plan: ArchivePlan = serde_json::from_value(snapshot["normalized"].clone())
+    let mut plan: ArchivePlan = serde_json::from_value(snapshot["normalized"].clone())
         .map_err(|_| ToolOutcome::fail("invalid_plan", "方案字段无效"))?;
     validate_plan(&plan)?;
+    gate::check(state, tx, task_id, &mut plan.archives)
+        .await
+        .map_err(|e| ToolOutcome::fail("artifact_blocked", e.to_string()))?;
+    snapshot["normalized"] = json!(plan);
     let plan = &plan;
     let work_id = upsert_work(tx, plan).await?;
     let release_id = match plan.version.release_vndb_id.as_deref() {
@@ -305,21 +273,11 @@ pub async fn materialize(
             .sha256
             .as_deref()
             .ok_or_else(|| ToolOutcome::fail("missing_hash", "方案缺少实测哈希"))?;
-        let path = state
-            .sandbox
-            .resolve_read(&archive.storage_path)
-            .map_err(|e| ToolOutcome::fail("invalid_path", e))?;
-        if file_sha256(&path).map_err(|_| ToolOutcome::fail("hash_error", "无法重新核验文件"))?
-            != sha256
-        {
-            return Err(ToolOutcome::fail("hash_error", "审核前文件已变化"));
-        }
-        let (file_name, size, storage_path, manifest, entries) = (
+        let (file_name, size, storage_path, manifest) = (
             &archive.file_name,
             archive.size_bytes,
             &archive.storage_path,
             &archive.manifest,
-            &archive.entries,
         );
         let existing = sqlx::query(
             "SELECT a.id,v.id AS version_id,v.project_id FROM archives a JOIN patch_versions v ON v.id=a.patch_version_id WHERE a.sha256=? AND a.state!='rejected' LIMIT 1",
@@ -349,8 +307,8 @@ pub async fn materialize(
         }
         let archive_id = new_id();
         sqlx::query(
-            "INSERT INTO archives(id,patch_version_id,sha256,size_bytes,file_name,storage_path,manifest_json,state)
-             VALUES (?,?,?,?,?,?,?,'pending_review')",
+            "INSERT INTO archives(id,patch_version_id,sha256,size_bytes,file_name,storage_path,manifest_json,state,artifact_id)
+             VALUES (?,?,?,?,?,?,?,'pending_review',?)",
         )
         .bind(&archive_id)
         .bind(&version_id)
@@ -358,41 +316,12 @@ pub async fn materialize(
         .bind(size)
         .bind(file_name)
         .bind(storage_path)
-        .bind(manifest.to_string())
+        .bind(manifest.to_string()).bind(manifest["artifact_id"].as_str())
         .execute(&mut **tx)
         .await
         .map_err(|_| ToolOutcome::fail("db_error", "写入归档记录失败"))?;
-        for entry in entries.iter().take(5000) {
-            let Some(path) = entry.get("path").and_then(Value::as_str) else {
-                continue;
-            };
-            if !safe_entry_path(path) {
-                continue;
-            }
-            let kind = if entry
-                .get("is_dir")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                "directory"
-            } else if entry
-                .get("is_symlink")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                "symlink"
-            } else {
-                "file"
-            };
-            sqlx::query("INSERT INTO archive_files(id,archive_id,path,size_bytes,sha256,kind) VALUES (?,?,?,?,NULL,?)")
-                .bind(new_id())
-                .bind(&archive_id)
-                .bind(path)
-                .bind(entry.get("size").and_then(Value::as_i64).unwrap_or(0))
-                .bind(kind)
-                .execute(&mut **tx)
-                .await
-                .map_err(|_| ToolOutcome::fail("db_error", "写入归档文件清单失败"))?;
+        if manifest["volumes"][0] == manifest["artifact_id"] {
+            sqlx::query("INSERT INTO archive_files(id,archive_id,path,size_bytes,sha256,kind) SELECT id,?,original_name,size_bytes,sha256,kind FROM artifacts WHERE job_id=? AND task_id=?").bind(&archive_id).bind(manifest["analysis_id"].as_str()).bind(task_id).execute(&mut **tx).await.map_err(db_error)?;
         }
         archive_ids.push(archive_id);
     }
@@ -814,22 +743,6 @@ fn merge_aliases(provided: &[String], names: &[&str]) -> Vec<String> {
         }
     }
     out
-}
-
-fn file_sha256(path: &Path) -> Result<String, std::io::Error> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
 }
 
 #[cfg(test)]

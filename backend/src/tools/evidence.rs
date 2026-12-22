@@ -305,7 +305,7 @@ pub async fn nas_scan(state: &AppState, args: &Value) -> ToolOutcome {
     let name_contains = opt_str(args, "name_contains").map(|value| value.to_ascii_lowercase());
     let subpath = opt_str(args, "subpath");
     let mut scanned = Vec::new();
-    for root in roots {
+    for (idx, root) in roots.into_iter().enumerate() {
         let base = match &subpath {
             Some(subpath) => {
                 let candidate = root.join(subpath);
@@ -340,7 +340,7 @@ pub async fn nas_scan(state: &AppState, args: &Value) -> ToolOutcome {
             }
             let metadata = entry.metadata().ok();
             scanned.push(json!({
-                "path": path.display().to_string(),
+                "root":idx,"path": path.strip_prefix(&root).unwrap_or(path).display().to_string(),
                 "file_name": entry.file_name().to_string_lossy(),
                 "size_bytes": metadata.as_ref().map(|m| m.len()).unwrap_or(0),
                 "modified": metadata
@@ -383,6 +383,12 @@ fn is_candidate_archive(name: &str) -> bool {
     ]
     .iter()
     .any(|suffix| name.ends_with(suffix))
+        || name.rsplit_once('.').is_some_and(|(_, n)| {
+            n.len() >= 3
+                && n.trim_start_matches(['r', 'z'])
+                    .bytes()
+                    .all(|v| v.is_ascii_digit())
+        })
 }
 
 fn extract_title(html: &str) -> Option<String> {

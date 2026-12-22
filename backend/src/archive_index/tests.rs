@@ -64,20 +64,20 @@ async fn upgrade_existing_v3_database_preserves_reviews_and_isolates_legacy_post
         },
     )
     .await
-    .unwrap();
+    .unwrap_err();
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM patch_versions WHERE visible=1")
             .fetch_one(&db)
             .await
             .unwrap(),
-        2
+        1
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM telegram_publications")
             .fetch_one(&db)
             .await
             .unwrap(),
-        2
+        1
     );
     assert!(sqlx::query("PRAGMA foreign_key_check")
         .fetch_all(&db)

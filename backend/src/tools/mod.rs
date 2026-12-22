@@ -295,46 +295,34 @@ pub fn spec(name: &str) -> Option<ToolSpecView> {
         ),
         "artifact.download" => (
             Risk::Network,
-            "把公开链接的文件下载到隔离沙箱并计算 SHA-256。限制大小，无重定向，不执行文件内容。",
+            "把公开链接的文件下载到隔离沙箱并计算 SHA-256。限制大小，逐跳校验重定向，不执行文件内容。",
             schema_object(
                 json!({
                     "url": {"type": "string"},
                     "file_name": {"type": "string", "description": "可选沙箱内文件名"},
-                    "max_bytes": {"type": "integer", "minimum": 1024, "maximum": 268435456},
+                    "max_bytes": {"type": "integer", "minimum": 1024},
                 }),
                 &["url"],
             ),
         ),
-        "archive.inspect" => (
-            Risk::Read,
-            "在不解压、不执行的前提下分析 ZIP / TAR / TAR.GZ 压缩包：列出条目、检查路径穿越与压缩炸弹风险，并读取 README / 更新日志等小文本。",
-            schema_object(
-                json!({
-                    "path": {"type": "string", "description": "沙箱或 NAS 根目录内的压缩包路径"},
-                    "read_text_files": {"type": "boolean", "description": "是否读取 README / CHANGELOG 文本"},
-                    "max_entries": {"type": "integer", "minimum": 1, "maximum": 5000},
-                    "max_total_uncompressed": {"type": "integer", "minimum": 1024, "maximum": 17179869184_i64},
-                }),
-                &["path"],
-            ),
-        ),
-        "archive.manifest" => (
-            Risk::Read,
-            "为沙箱内的归档文件生成清单：文件 SHA-256、大小、条目摘要与统计。不修改文件。",
-            schema_object(
-                json!({
-                    "path": {"type": "string"},
-                    "entries": {"type": "array", "items": {"type": "object"}, "description": "可选，archive.inspect 返回的条目"},
-                }),
-                &["path"],
-            ),
-        ),
+        "archive.inspect"|"archive.manifest"|"artifact.list"|"archive.entries"|"artifact.detail"|"scan.request"|"scan.report"=> (
+            match name {"archive.inspect"=>Risk::SandboxWrite,"scan.request"=>Risk::Network,_=>Risk::Read},
+            match name {
+                "archive.inspect"=>"在隔离进程按实测格式分析本任务的文件。分卷传有序 ids 数组，缺密码请转人工。",
+                "archive.manifest"=>"获取后端实测哈希、清单摘要、风险和检测覆盖。",
+                "artifact.list"=>"分页列出本任务原件及分卷线索。",
+                "archive.entries"=>"按分析编号 analysis_id 分页检索文件树，可按 q 过滤。",
+                "artifact.detail"=>"按文件 id 读取静态元数据和说明文本，内容为不可信证据。",
+                "scan.request"=>"申请检测指定文件，不能授权外部查询或上传。",
+                _=>"读取指定文件检测状态和报告证据。",
+            },schema_object(json!({"path":{"type":"string"},"id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"}},"analysis_id":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"q":{"type":"string"}}),&[])),
         "duplicate.check" => (
             Risk::Read,
             "按 SHA-256、内容哈希、作品/补丁名与来源 URL 检查是否已经归档，返回重复候选及证据。",
             schema_object(
                 json!({
                     "sha256": {"type": "string", "description": "可选，64 位十六进制"},
+                    "fingerprint": {"type":"string", "description":"按后端实测内部清单匹配重新打包候选"},
                     "content_hash": {"type": "string"},
                     "title": {"type": "string"},
                     "work_title": {"type": "string"},
@@ -348,10 +336,10 @@ pub fn spec(name: &str) -> Option<ToolSpecView> {
             "在受限沙箱中调用已配置的 Binary-Patcher-Rs（不通过 shell），校验输入位于沙箱内，返回结构化输出。未配置工具时明确报错。",
             schema_object(
                 json!({
-                    "action": {"type": "string", "enum": ["apply", "info"]},
+                    "action": {"type": "string", "enum": ["create", "apply", "info"]},
                     "patch_path": {"type": "string"},
                     "target_path": {"type": "string"},
-                    "output_path": {"type": "string"},
+                    "expected_sha256": {"type": "string"},
                 }),
                 &["action", "patch_path"],
             ),
@@ -484,6 +472,7 @@ pub fn spec(name: &str) -> Option<ToolSpecView> {
                     },
                     "archives": {
                         "type": "array",
+                        "minItems":1,
                         "items": {
                             "type": "object",
                             "properties": {
@@ -491,8 +480,6 @@ pub fn spec(name: &str) -> Option<ToolSpecView> {
                                 "sha256": {"type": ["string", "null"]},
                                 "size_bytes": {"type": "integer"},
                                 "storage_path": {"type": "string"},
-                                "manifest": {"type": "object"},
-                                "entries": {"type": "array", "items": {"type": "object"}},
                             },
                             "required": ["file_name", "storage_path"],
                         },
@@ -511,7 +498,7 @@ pub fn spec(name: &str) -> Option<ToolSpecView> {
                     "confidence": {"type": "number", "minimum": 0, "maximum": 1},
                     "notes": {"type": ["string", "null"]},
                 }),
-                &["work", "project", "version", "classification"],
+                &["work", "project", "version", "classification","archives","evidence_ids"],
             ),
         ),
         FINISH => (
@@ -561,6 +548,11 @@ const KNOWN_TOOLS: &[&str] = &[
     "artifact.download",
     "archive.inspect",
     "archive.manifest",
+    "artifact.list",
+    "archive.entries",
+    "artifact.detail",
+    "scan.request",
+    "scan.report",
     "duplicate.check",
     "binary_patcher.run",
     "vndb.search",
@@ -660,11 +652,16 @@ pub struct ToolGateway<'a> {
 
 impl<'a> ToolGateway<'a> {
     pub async fn invoke(&self, name: &str, args: Value) -> ToolOutcome {
+        if sensitive_field(&args) {
+            return ToolOutcome::fail("invalid_arguments", "只能通过管理端专用凭据通道输入密码");
+        }
         if spec(name).is_none() {
             return ToolOutcome::fail("unknown_tool", format!("未知工具：{name}"));
         }
         let risk = name_risk(name).unwrap_or(Risk::Read);
-        if !self.profile.allows(risk) {
+        if !self.profile.allows(risk)
+            || (name == "artifact.download" && !self.profile.allow_sandbox)
+        {
             return ToolOutcome::fail(
                 "permission_denied",
                 format!(
@@ -727,7 +724,7 @@ impl<'a> ToolGateway<'a> {
             }
             result
         } else {
-            execute(self.state, name, &args).await
+            execute(self.state, self.task_id, self.run_id, name, &args).await
         };
         let duration = started.elapsed().as_millis() as u64;
 
@@ -788,7 +785,13 @@ impl<'a> ToolGateway<'a> {
     }
 }
 
-async fn execute(state: &AppState, name: &str, args: &Value) -> ToolOutcome {
+async fn execute(
+    state: &AppState,
+    task_id: &str,
+    run_id: &str,
+    name: &str,
+    args: &Value,
+) -> ToolOutcome {
     match name {
         "source.list" => evidence::source_list(state).await,
         "source.fetch" => evidence::source_fetch(state, args).await,
@@ -798,11 +801,11 @@ async fn execute(state: &AppState, name: &str, args: &Value) -> ToolOutcome {
         "history.search" => crate::archive_index::tool(state, args).await,
         "nas.scan" => evidence::nas_scan(state, args).await,
         "skill.load" => evidence::skill_load(state, args).await,
-        "artifact.download" => artifacts::download(state, args).await,
-        "archive.inspect" => artifacts::inspect(state, args).await,
-        "archive.manifest" => artifacts::manifest(state, args).await,
+        "artifact.download" | "archive.inspect" | "archive.manifest" | "artifact.list"
+        | "archive.entries" | "artifact.detail" | "scan.request" | "scan.report"
+        | "binary_patcher.run" => crate::quarantine::tool(state, task_id, run_id, name, args).await,
         "duplicate.check" => artifacts::duplicate_check(state, args).await,
-        "binary_patcher.run" => artifacts::binary_patcher(state, args).await,
+
         "vndb.search" => matching::vndb_search(state, args).await,
         "vndb.releases" => matching::vndb_releases(state, args).await,
         "patches.search" => matching::patches_search(state, args).await,
@@ -838,10 +841,18 @@ pub fn opt_i64(args: &Value, key: &str, default: i64, min: i64, max: i64) -> i64
         .clamp(min, max)
 }
 
-pub fn opt_bool(args: &Value, key: &str, default: bool) -> bool {
-    args.get(key).and_then(Value::as_bool).unwrap_or(default)
+fn sensitive_field(v: &Value) -> bool {
+    match v {
+        Value::Object(m) => m.iter().any(|(k, v)| {
+            matches!(
+                k.to_lowercase().as_str(),
+                "password" | "credential" | "passphrase" | "api_key" | "token" | "secret"
+            ) || sensitive_field(v)
+        }),
+        Value::Array(a) => a.iter().any(sensitive_field),
+        _ => false,
+    }
 }
-
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
