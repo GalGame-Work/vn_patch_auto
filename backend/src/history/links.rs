@@ -64,7 +64,7 @@ impl Catalog {
                 line: row.get("line_no"),
             });
         }
-        let rows=sqlx::query("SELECT w.vndb_id,w.original_title,w.chinese_title,w.english_title,w.aliases_json,v.source_url FROM works w JOIN patch_projects p ON p.work_id=w.id JOIN patch_versions v ON v.project_id=p.id WHERE v.visible=1 AND w.vndb_id IS NOT NULL").fetch_all(db).await.map_err(db_error)?;
+        let rows=sqlx::query("SELECT w.vndb_id,w.original_title,w.chinese_title,w.english_title,w.aliases_json,v.source_url FROM works w JOIN patch_projects p ON p.work_id=w.id JOIN patch_versions v ON v.project_id=p.id WHERE v.visible=1 AND p.status IN ('approved','archived') AND w.vndb_id IS NOT NULL").fetch_all(db).await.map_err(db_error)?;
         for row in rows {
             let id = row.get::<&str, _>("vndb_id").to_ascii_lowercase();
             catalog
@@ -88,26 +88,40 @@ impl Catalog {
     fn match_message(&self, text: &str, date: Option<&str>, links: &[String]) -> Value {
         // 裸 V1 和 V1.2 常为补丁版本。只有标准 VNDB 链接、标注或完整 [v编号] 字段可作为 ID。
         static ID: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"(?i)(?:https?://(?:www\.)?vndb\.org/|\bvndb\s*[:：]?\s*|\[)(v[0-9]+)\b")
-                .unwrap()
+            Regex::new(r"(?i)(?:https?://(?:www\.)?vndb\.org/|\bvndb\s*[:：]?\s*)(v[0-9]+)\b|[\[［](v[0-9]+(?:\s*[&＆,，、+]\s*v[0-9]+)*)[\]］]").unwrap()
         });
         static VER: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"(?i)(?:版本\s*[:：]?\s*v?|\bV)([0-9]+(?:\.[0-9]+)*[a-z]?)\b").unwrap()
         });
         let joined = format!("{text}\n{}", links.join("\n"));
-        let ids: HashSet<_> = ID
-            .captures_iter(&joined)
-            .filter(|c| !joined[c.get(0).unwrap().end()..].starts_with('.'))
-            .map(|c| c[1].to_lowercase())
-            .collect();
+        let mut ids = HashSet::new();
+        for captures in ID.captures_iter(&joined) {
+            let field = captures
+                .get(1)
+                .or_else(|| captures.get(2))
+                .unwrap()
+                .as_str();
+            ids.extend(
+                field
+                    .split(['&', '＆', ',', '，', '、', '+'])
+                    .map(|s| s.trim().to_ascii_lowercase()),
+            );
+        }
+        // VNDB 网址或编号中的 v100 不是版本号。实体链接只用于认作品，不参与版本匹配。
+        let version_text = ID.replace_all(text, " ");
         let day = date.and_then(|s| s.get(..10)).map(|s| s.replace('-', ""));
         let plain = normalize(text);
         let lower = text.to_lowercase();
         let versions: HashSet<_> = VER
-            .captures_iter(text)
+            .captures_iter(&version_text)
             .map(|c| c[1].to_lowercase())
             .collect();
         let contains = |name: &str| name.chars().count() >= 2 && plain.contains(name);
+        let byline = lower
+            .trim_start()
+            .strip_prefix('【')
+            .and_then(|s| s.split_once('】'))
+            .map(|(name, _)| name);
         let mut matches = Vec::new();
         for r in &self.records {
             let f = &r.fields;
@@ -128,7 +142,10 @@ impl Catalog {
             if !id && !title && !alias && !source && !filename {
                 continue;
             }
-            let group = f.groups.iter().any(|g| lower.contains(&g.to_lowercase()));
+            let group = f
+                .groups
+                .iter()
+                .any(|g| byline.unwrap_or(&lower).contains(&g.to_lowercase()));
             let version = f
                 .versions
                 .iter()
@@ -140,9 +157,7 @@ impl Catalog {
             let published = day.as_ref().is_some_and(|d| f.dates.contains(d));
             let conflict = (!ids.is_empty() && !id)
                 || (!f.versions.is_empty() && !versions.is_empty() && !version)
-                || text
-                    .strip_prefix('【')
-                    .is_some_and(|s| s.contains('】') && !f.groups.is_empty() && !group);
+                || (byline.is_some() && !f.groups.is_empty() && !group);
             let signals = [
                 (id, 6, "VNDB ID"),
                 (title, 4, "作品标题"),
@@ -278,6 +293,46 @@ pub async fn decide(
 mod tests {
     use super::*;
     use crate::{archive_index, history::import_telegram_export, state::test_support};
+
+    #[test]
+    fn work_numbers_do_not_imply_versions_or_override_the_byline() {
+        let name = "[社][20000101]月之歌[v100][Windows][甲组&V1.2][20210101][CHS].rar";
+        let catalog = Catalog {
+            records: vec![Record {
+                id: 1,
+                name: name.into(),
+                source: "测试".into(),
+                line: 1,
+                fields: archive_index::parser::parse(1, name).fields,
+            }],
+            ..Default::default()
+        };
+        for text in [
+            "【甲组】月之歌 https://vndb.org/v100",
+            "【甲组】月之歌 [v99&V100]",
+            "【甲组】月之歌 VNDB: v100",
+        ] {
+            let analysis = catalog.match_message(text, None, &[]);
+            assert_eq!(analysis["status"], "clear");
+            assert_eq!(
+                analysis["candidates"][0]["reasons"],
+                json!(["VNDB ID", "作品标题", "汉化组"])
+            );
+        }
+        for text in [
+            "【乙组】月之歌 [v100] 参考甲组",
+            "【甲组】月之歌 [v100] 版本 V2.0",
+        ] {
+            assert_eq!(
+                catalog.match_message(text, None, &[])["status"],
+                "candidate"
+            );
+        }
+        assert_eq!(
+            catalog.match_message("[V1.2]", None, &[])["status"],
+            "unmatched"
+        );
+    }
 
     #[tokio::test]
     async fn revisions_links_ambiguity_and_human_decisions() {

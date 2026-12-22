@@ -14,6 +14,9 @@ static VERSION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(?:v|beta)?[0-9]+(?:\.[0-9]+)*[a-z]?$").unwrap());
 static JOINED_VERSION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(.+组)(V[0-9]+(?:\.[0-9]+)*)$").unwrap());
+static PLATFORM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:windows(?: [0-9]+)?|win(?:32|64)?|pc|mac(?: ?os(?: x)?)?|linux|dos|android|ios|playstation (?:[1-5]|vita|portable)|ps(?:[1-5]|p|vita)|nintendo (?:switch|3?ds)|switch|ns|xbox(?: 360| one)?)$").unwrap()
+});
 
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub struct Fields {
@@ -134,7 +137,6 @@ fn parse_fields(stem: &str, f: &mut Fields) {
     }
     let mut end = fields[anchor].get(0).unwrap().end();
     let mut rest = Vec::new();
-    let mut platform_seen = false;
     for cap in &fields[anchor + 1..] {
         let whole = cap.get(0).unwrap();
         let gap = cleaned[end..whole.start()].trim();
@@ -158,15 +160,12 @@ fn parse_fields(stem: &str, f: &mut Fields) {
         }) {
             f.languages
                 .extend(parts(value).map(str::to_ascii_uppercase));
-        } else if !platform_seen {
-            platform_seen = true;
-            if value == "WindowsLinuxMac OS" {
-                f.platforms = vec!["Windows".into(), "Linux".into(), "Mac OS".into()];
-                f.issues.push("平台之间缺少分隔符".into());
-            } else if !missing(value) {
-                f.platforms
-                    .extend(parts(value).filter(|p| !p.is_empty()).map(str::to_owned));
-            }
+        } else if value == "WindowsLinuxMac OS" {
+            f.platforms
+                .extend(["Windows".into(), "Linux".into(), "Mac OS".into()]);
+            f.issues.push("平台之间缺少分隔符".into());
+        } else if parts(value).all(|part| PLATFORM.is_match(part)) {
+            f.platforms.extend(parts(value).map(str::to_owned));
         } else if VERSION.is_match(value) && value.starts_with(['V', 'v']) {
             f.versions.push(value.into());
         } else {
@@ -206,6 +205,11 @@ fn parse_fields(stem: &str, f: &mut Fields) {
         }
     } else {
         f.issues.push("汉化日缺失".into());
+    }
+    if f.platforms.is_empty() && rest.len() > 1 {
+        f.issues.push("平台和署名对应关系不明".into());
+        f.extra.extend(rest.into_iter().map(str::to_owned));
+        return;
     }
     if rest.is_empty() {
         f.issues.push("汉化组缺失".into());
@@ -281,6 +285,26 @@ pub fn directory_marker(raw: &str, parents: &std::collections::HashSet<&str>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_or_reordered_platform_does_not_shift_other_fields() {
+        let parse_tail = |tail: &str| {
+            parse(
+                1,
+                &format!("[社][20010101]作品[v123]{tail}[20250101][CHS].rar"),
+            )
+        };
+        let missing = parse_tail("[甲组&V1.2]");
+        assert_eq!(missing.status, "partial");
+        assert!(missing.fields.platforms.is_empty());
+        assert_eq!(missing.fields.groups, ["甲组"]);
+        let reordered = parse_tail("[甲组&V1.2][Windows][Linux]");
+        assert_eq!(reordered.status, "parsed");
+        assert_eq!(reordered.fields.platforms, ["Windows", "Linux"]);
+        let unknown = parse_tail("[未识别][甲组]");
+        assert_eq!(unknown.status, "partial");
+        assert!(unknown.fields.groups.is_empty() && unknown.fields.platforms.is_empty());
+        assert_eq!(unknown.fields.extra, ["未识别", "甲组"]);
+    }
     #[test]
     fn historical_variants() {
         let e = parse(
