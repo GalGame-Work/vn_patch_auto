@@ -126,6 +126,11 @@ async fn ingest(db: &SqlitePool, input: Import) -> Result<Value, Error> {
         }
         let mut count = Counts::default();
         let mut entries = Vec::new();
+        let parents = list
+            .content
+            .lines()
+            .filter_map(|s| s.trim().rsplit_once(['/', '\\']).map(|(p, _)| p))
+            .collect::<HashSet<_>>();
         for (n, line) in list.content.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
@@ -133,7 +138,11 @@ async fn ingest(db: &SqlitePool, input: Import) -> Result<Value, Error> {
             if totals.records >= 50000 || line.len() > 8192 {
                 return Err(bad("每次最多 50000 条记录，单行最多 8192 字节"));
             }
-            let entry = parser::parse(n + 1, line);
+            let mut entry = parser::parse(n + 1, line);
+            if entry.format.is_empty() && parser::directory_marker(line, &parents) {
+                entry.status = "auxiliary";
+                entry.fields.issues.clear();
+            }
             totals.add(&entry);
             count.add(&entry);
             if is_archive(&entry) && names.insert(entry.file_name.clone()) {

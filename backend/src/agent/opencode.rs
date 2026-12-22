@@ -43,7 +43,7 @@ impl OpenCodeRuntime {
     }
 
     fn mcp_url(&self, ctx: &AgentContext<'_>) -> Result<String, RuntimeError> {
-        let token = ctx.state.cfg.mcp_token.as_deref().ok_or_else(|| {
+        ctx.state.cfg.mcp_token.as_deref().ok_or_else(|| {
             RuntimeError::new(
                 "mcp_token_not_configured",
                 "OpenCode 适配器需要 AGENT_MCP_TOKEN 才能把工具调用回传给 Rust",
@@ -57,7 +57,6 @@ impl OpenCodeRuntime {
             };
             format!("http://{host}:{}", ctx.state.cfg.port)
         });
-        let _ = token;
         Ok(format!(
             "{}/api/mcp/{}",
             base.trim_end_matches('/'),
@@ -151,7 +150,7 @@ impl OpenCodeRuntime {
                 "type": "remote",
                 "url": url,
                 "codemode": false,
-            "headers": { "Authorization": format!("Bearer {token}"), "X-Run-Id": ctx.run_id },
+                "headers": { "Authorization": format!("Bearer {token}"), "X-Run-Id": ctx.run_id },
                 "timeout": {
                     "startup": 10000,
                     "catalog": 10000,

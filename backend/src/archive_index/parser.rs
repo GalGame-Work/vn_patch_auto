@@ -241,9 +241,6 @@ pub fn parse(line_no: usize, raw: &str) -> Entry {
         if !matches!(
             entry.format.as_str(),
             "txt" | "py" | "md" | "bat" | "sh" | "ps1"
-        ) && !matches!(
-            name,
-            "删除旧文件" | "VN视觉小说汉化补丁遗产归档／VN視覺小說漢化補丁遺產歸檔"
         ) {
             entry.status = "unparsed";
             entry.fields.issues.push("未知记录类型".into());
@@ -268,6 +265,17 @@ pub fn parse(line_no: usize, raw: &str) -> Entry {
         "partial"
     };
     entry
+}
+
+/// 目录行可以由同一份清单中的子路径证明。双语目录标签沿用全角斜线。
+pub fn directory_marker(raw: &str, parents: &std::collections::HashSet<&str>) -> bool {
+    let path = raw.trim().trim_start_matches('\u{feff}');
+    path == "删除旧文件"
+        || parents.contains(path)
+        || path.rsplit_once(['/', '\\']).is_some_and(|(parent, leaf)| {
+            leaf.split_once('／')
+                .is_some_and(|(label, translation)| label == parent && !translation.is_empty())
+        })
 }
 
 #[cfg(test)]

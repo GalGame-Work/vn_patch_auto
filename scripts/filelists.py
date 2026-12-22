@@ -114,6 +114,23 @@ def verify(directory, args):
             after = counts()
             assert after['history_lists'] == len(inputs) and after['history_entries'] == len(lines)
             assert not any(n for k, n in after.items() if not k.startswith('history_'))
+            originals = [(item['source'], i, line) for item in inputs
+                         for i, line in enumerate(item['content'].splitlines(), 1) if line.strip()]
+            assert originals == conn.execute('''SELECT l.source,e.line_no,e.raw_line FROM history_entries e
+                JOIN history_lists l ON e.list_id=l.id ORDER BY e.id''').fetchall()
+            rows = conn.execute('''SELECT e.file_name, e.volume_no, e.volume_set,
+                (SELECT group_concat(vndb_id) FROM history_works WHERE entry_id=e.id)
+                FROM history_entries e WHERE e.format IN ('rar','zip','7z') ORDER BY e.id''').fetchall()
+            assert [row[0] for row in rows] == names
+            for name, volume, group, saved in rows:
+                field = re.search(r'\[(v[0-9]+(?:&[vV][0-9]+)*)\]', name)
+                assert set(saved.split(',') if saved else []) == (set(field[1].lower().split('&')) if field else set())
+                part = re.search(r'(?i)\.part(\d+)\.', name)
+                assert volume == (int(part[1]) if part else None)
+                assert group == (name.replace(part[0], '.') if part else None)
+            assert first['volume_sets'] == len({row[2] for row in rows if row[2]})
+            duplicate_groups = collections.Counter(collections.Counter(names).values())
+            print('文件名出现次数分布', dict(sorted(duplicate_groups.items())))
             dump = list(conn.iterdump())
             repeat = send(origin, token, inputs, False)
             assert repeat['inserted'] == 0 and dump == list(conn.iterdump())

@@ -75,7 +75,7 @@ pub async fn list(
                 "confidence": normalized.get("confidence").cloned().unwrap_or(Value::Null),
                 "project_id": plan.get("project_id").and_then(Value::as_str),
                 "version_id": plan.get("version_id").and_then(Value::as_str),
-                "archive_count": plan.get("archive_ids").and_then(Value::as_array).map(|ids| ids.len()),
+                "archive_count": plan.get("archive_ids").or_else(||normalized.get("archives")).and_then(Value::as_array).map(Vec::len),
             })
         })
         .collect())
@@ -730,13 +730,12 @@ pub async fn publish(state: &AppState, publication_id: &str) -> Result<Value, St
             .map(|code| format!("telegram_{code}"))
             .unwrap_or_else(|| "telegram_request_failed".into());
         let safe = json!({"ok": false, "error_code": error_code});
-        let _ = sqlx::query(
-            "UPDATE telegram_publications SET state='failed',response_json=? WHERE id=?",
-        )
-        .bind(safe.to_string())
-        .bind(publication_id)
-        .execute(&state.db)
-        .await;
+        sqlx::query("UPDATE telegram_publications SET state='failed',response_json=? WHERE id=?")
+            .bind(safe.to_string())
+            .bind(publication_id)
+            .execute(&state.db)
+            .await
+            .map_err(|_| "发送未确认且记录失败，请人工核查频道和发送记录")?;
         return Err("Telegram 拒绝了这次发布请求；请检查 Bot 权限、频道 ID 与消息内容".into());
     }
     let message_id = payload
@@ -781,27 +780,25 @@ pub async fn publish(state: &AppState, publication_id: &str) -> Result<Value, St
     .execute(&mut *tx)
     .await
     .map_err(|_| "更新归档状态失败".to_owned())?;
-    tx.commit()
-        .await
-        .map_err(|_| "提交发布事务失败".to_owned())?;
-
     let task_id: Option<String> = sqlx::query_scalar(
         "SELECT task_id FROM agent_reviews WHERE json_extract(plan_json,'$.version_id')=? ORDER BY created_at DESC LIMIT 1",
     )
     .bind(&version_id)
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten();
+    .fetch_optional(&mut *tx)
+    .await.map_err(|_|"已发送，读取发布审计任务失败，请人工核对")?;
     if let Some(task_id) = task_id {
-        let _ = crate::agent::journal::append_event(
-            &state.db,
+        crate::agent::journal::append_event(
+            &mut *tx,
             &task_id,
             "publication",
             &json!({"publication_id": publication_id, "message_id": message_id}),
         )
-        .await;
+        .await
+        .map_err(|_| "已发送，记录发布事件失败，请人工核对")?;
     }
+    tx.commit()
+        .await
+        .map_err(|_| "已发送，提交发布事务失败，请人工核对")?;
     Ok(json!({
         "published": true,
         "publication_id": publication_id,

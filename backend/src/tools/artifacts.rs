@@ -73,6 +73,7 @@ pub async fn download(state: &AppState, args: &Value) -> ToolOutcome {
     ToolOutcome::ok(json!({
         "url": final_url.as_str(),"path":destination.display().to_string(),"storage_path":relative,
         "file_name":destination.file_name().map(|n| n.to_string_lossy().to_string()),
+        "original_name":raw_name,"scan_status":"not_scanned",
         "size_bytes": written,"sha256":hash,"executed":false,
     }))
     .with_evidence(vec![EvidenceRef::file(relative, hash)])
@@ -247,7 +248,11 @@ fn inspect_zip(
         }
         if read_texts && is_text_candidate(&name) && size <= MAX_TEXT_ENTRY && size > 0 {
             let mut buffer = Vec::new();
-            let _ = entry.by_ref().take(MAX_TEXT_ENTRY).read_to_end(&mut buffer);
+            entry
+                .by_ref()
+                .take(MAX_TEXT_ENTRY)
+                .read_to_end(&mut buffer)
+                .map_err(|_| "读取 ZIP 文本条目失败")?;
             let text = String::from_utf8_lossy(&buffer);
             texts.insert(name.clone(), json!(truncate(&text, 60_000)));
         }
@@ -344,7 +349,11 @@ fn inspect_tar(
         total_uncompressed = total_uncompressed.saturating_add(size);
         if read_texts && is_text_candidate(&path_value) && size <= MAX_TEXT_ENTRY && size > 0 {
             let mut buffer = Vec::new();
-            let _ = entry.by_ref().take(MAX_TEXT_ENTRY).read_to_end(&mut buffer);
+            entry
+                .by_ref()
+                .take(MAX_TEXT_ENTRY)
+                .read_to_end(&mut buffer)
+                .map_err(|_| "读取 TAR 文本条目失败")?;
             let text = String::from_utf8_lossy(&buffer);
             texts.insert(path_value.clone(), json!(truncate(&text, 60_000)));
         }

@@ -151,6 +151,68 @@ async fn atomic_import_is_repeatable_and_preserves_provenance() {
 }
 
 #[tokio::test]
+async fn same_work_and_credit_only_suggest_duplicates_and_volumes_are_separate() {
+    let env = test_support::env(None).await;
+    let db = &env.state.db;
+    let base = "[厂牌][20100102]作品[v12][Windows][甲组&V1.2][20240229][CHS]";
+    let list = |content: String| Import {
+        dry_run: Some(false),
+        lists: vec![Input {
+            source: "批次/Filelist.txt".into(),
+            batch: "旧版".into(),
+            content,
+        }],
+    };
+    ingest(
+        db,
+        list(format!(
+            "{base}.part1.rar\n{base}.part2.rar\n未知目录\n未知目录\\a.txt"
+        )),
+    )
+    .await
+    .unwrap();
+    let similar = || {
+        search(
+            db,
+            Search {
+                filter: Some("similar".into()),
+                ..Default::default()
+            },
+        )
+    };
+    assert_eq!(similar().await.unwrap()["total"], 0);
+    let update = ingest(db, list(format!("{}.zip", base.replace("V1.2", "V1.3"))))
+        .await
+        .unwrap();
+    assert_eq!(update["inserted"], 1);
+    assert_eq!(similar().await.unwrap()["total"], 3);
+    assert_eq!(
+        search(
+            db,
+            Search {
+                filter: Some("auxiliary".into()),
+                ..Default::default()
+            }
+        )
+        .await
+        .unwrap()["total"],
+        2
+    );
+    assert_eq!(
+        search(
+            db,
+            Search {
+                filter: Some("duplicates".into()),
+                ..Default::default()
+            }
+        )
+        .await
+        .unwrap()["total"],
+        0
+    );
+}
+
+#[tokio::test]
 async fn history_tool_uses_same_gateway_for_native_and_mcp() {
     let env = test_support::env(None).await;
     let state = &env.state;

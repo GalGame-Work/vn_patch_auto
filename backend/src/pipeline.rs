@@ -570,11 +570,12 @@ pub async fn poll_source(state: &AppState, source_id: &str) -> Result<usize, Str
                     }
                 }
             }
-            let _ = sqlx::query("UPDATE sources SET last_checked_at=?,last_error=NULL WHERE id=?")
+            sqlx::query("UPDATE sources SET last_checked_at=?,last_error=NULL WHERE id=?")
                 .bind(Utc::now().to_rfc3339())
                 .bind(source_id)
                 .execute(&state.db)
-                .await;
+                .await
+                .map_err(db_error)?;
             Ok(queued)
         }
         Err(error) => {
@@ -584,12 +585,13 @@ pub async fn poll_source(state: &AppState, source_id: &str) -> Result<usize, Str
                 ProviderError::Parse(_) => "数据源响应无效",
                 ProviderError::Unsupported => "该数据源类型尚不支持采集",
             };
-            let _ = sqlx::query("UPDATE sources SET last_checked_at=?,last_error=? WHERE id=?")
+            sqlx::query("UPDATE sources SET last_checked_at=?,last_error=? WHERE id=?")
                 .bind(Utc::now().to_rfc3339())
                 .bind(safe_message)
                 .bind(source_id)
                 .execute(&state.db)
-                .await;
+                .await
+                .map_err(db_error)?;
             Err(safe_message.to_owned())
         }
     };
