@@ -249,6 +249,7 @@ async fn approve_inner(
         &mut tx,
         &version_id,
         archive_ids.first().map(String::as_str),
+        &snapshot["normalized"]["version"],
     )
     .await?;
     crate::agent::journal::append_event(
@@ -510,6 +511,7 @@ async fn ensure_publication(
     tx: &mut Transaction<'_, Sqlite>,
     version_id: &str,
     archive_id: Option<&str>,
+    details: &Value,
 ) -> Result<Value, String> {
     if let Some(row) = sqlx::query(
         "SELECT id,preview_text,state FROM telegram_publications WHERE patch_version_id=? ORDER BY created_at DESC LIMIT 1",
@@ -542,6 +544,8 @@ async fn ensure_publication(
         &row.get::<String, _>("work_title"),
         row.get::<Option<String>, _>("group_name").as_deref(),
         row.get::<Option<String>, _>("version").as_deref(),
+        details["platform"].as_str(),
+        details["language"].as_str(),
         row.get::<Option<String>, _>("applies_to").as_deref(),
         row.get::<Option<String>, _>("patch_type").as_deref(),
         row.get::<Option<String>, _>("summary").as_deref(),
@@ -568,10 +572,13 @@ async fn ensure_publication(
     Ok(json!({"id": id, "text": text, "state": "preview", "existing": false}))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn compose_preview(
     work_title: &str,
     group_name: Option<&str>,
     version: Option<&str>,
+    platform: Option<&str>,
+    language: Option<&str>,
     applies_to: Option<&str>,
     patch_type: Option<&str>,
     summary: Option<&str>,
@@ -585,6 +592,12 @@ pub fn compose_preview(
     );
     if let Some(version) = version {
         body.push_str(&format!("\n版本：{}", html_escape(version)));
+    }
+    if let Some(platform) = platform {
+        body.push_str(&format!("\n平台：{}", html_escape(platform)));
+    }
+    if let Some(language) = language {
+        body.push_str(&format!("\n语言：{}", html_escape(language)));
     }
     if let Some(applies_to) = applies_to {
         body.push_str(&format!("\n适用版本：{}", html_escape(applies_to)));
@@ -860,12 +873,19 @@ mod tests {
             "<作品>",
             None,
             Some("1.0"),
+            Some("Windows"),
+            Some("CHS"),
             None,
             Some("full_text"),
             Some("<不能注入>"),
             "https://example.org/p",
         );
         assert!(text.contains("&lt;作品&gt;"));
+        assert_eq!(
+            text.lines().next(),
+            Some("<b>【未知汉化组】&lt;作品&gt;</b>")
+        );
+        assert!(text.contains("版本：1.0\n平台：Windows\n语言：CHS"));
         assert!(text.contains("&lt;不能注入&gt;"));
         assert!(text.chars().count() <= TELEGRAM_LIMIT);
     }

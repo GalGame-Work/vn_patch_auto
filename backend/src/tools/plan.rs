@@ -37,6 +37,8 @@ pub async fn compose(args: &Value) -> ToolOutcome {
         &work_title,
         opt_str(args, "group_name").as_deref(),
         opt_str(args, "version").as_deref(),
+        opt_str(args, "platform").as_deref(),
+        opt_str(args, "language").as_deref(),
         opt_str(args, "applies_to").as_deref(),
         opt_str(args, "patch_type").as_deref(),
         opt_str(args, "summary").as_deref(),
@@ -320,7 +322,7 @@ pub async fn materialize(
             &archive.entries,
         );
         let existing = sqlx::query(
-            "SELECT a.id,v.id AS version_id,v.project_id FROM archives a JOIN patch_versions v ON v.id=a.patch_version_id WHERE a.sha256=? LIMIT 1",
+            "SELECT a.id,v.id AS version_id,v.project_id FROM archives a JOIN patch_versions v ON v.id=a.patch_version_id WHERE a.sha256=? AND a.state!='rejected' LIMIT 1",
         )
         .bind(sha256)
         .fetch_optional(&mut **tx)

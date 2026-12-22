@@ -406,11 +406,15 @@ pub fn spec(name: &str) -> Option<ToolSpecView> {
         ),
         "patch.name" => (
             Risk::Read,
-            "按 vn_patch 归档命名规范生成安全文件名与标准显示名。",
+            "生成暂存显示名。字段齐全时 nas_file_name 返回正式 NAS 候选名，不改名、不写文件。",
             schema_object(
                 json!({
                     "work_title": {"type": "string"},
                     "chinese_title": {"type": "string"},
+                    "brand":{"type":"string"},"released":{"type":"string"},
+                    "vndb_id":{"type":"string"},"platform":{"type":"string"},
+                    "patch_date":{"type":"string"},"language":{"type":"string"},
+                    "format":{"enum":["rar","zip","7z"]},"volume_no":{"type":"integer","minimum":1},
                     "group_name": {"type": "string"},
                     "patch_type": {"type": "string"},
                     "version": {"type": "string"},
@@ -421,7 +425,7 @@ pub fn spec(name: &str) -> Option<ToolSpecView> {
         ),
         "publication.compose" => (
             Risk::Read,
-            "生成 Telegram 发布预览文本（HTML 标题、版本、汉化组、类型、摘要与来源链接）。只生成预览，不发送。",
+            "生成 Telegram 发布预览，标题仅为【汉化组名】游戏标题，版本、平台、语言、更新说明与来源放正文。只预览，不发送。",
             schema_object(
                 json!({
                     "work_title": {"type": "string"},
@@ -430,6 +434,7 @@ pub fn spec(name: &str) -> Option<ToolSpecView> {
                     "applies_to": {"type": "string"},
                     "patch_type": {"type": "string"},
                     "summary": {"type": "string"},
+                    "platform":{"type":"string"}, "language":{"type":"string"},
                     "source_url": {"type": "string"},
                 }),
                 &["work_title", "source_url"],
@@ -437,7 +442,7 @@ pub fn spec(name: &str) -> Option<ToolSpecView> {
         ),
         "plan.submit" => (
             Risk::DbWrite,
-            "提交结构化归档方案。工具会做确定性策略校验（收录范围、来源、哈希、去重、命名、路径），然后写入待审核的补丁项目/版本/归档与人工审核单。这是 Agent 唯一允许的数据库写入边界。",
+            "提交结构化归档方案，校验收录范围、来源、哈希、重复和路径后仅写审核单与审计。批准后才生成正式实体和发布预览。",
             schema_object(
                 json!({
                     "evidence_ids": {"type": "array", "items": {"type": "string"}},
@@ -471,6 +476,7 @@ pub fn spec(name: &str) -> Option<ToolSpecView> {
                             "version": {"type": ["string", "null"]},
                             "applies_to": {"type": ["string", "null"]},
                             "release_vndb_id": {"type": ["string", "null"]},
+                            "platform":{"type":["string","null"]},"language":{"type":["string","null"]},
                             "source_url": {"type": "string"},
                             "content_hash": {"type": "string"},
                         },

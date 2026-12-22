@@ -7,6 +7,85 @@ use axum::{
 };
 use tower::ServiceExt;
 
+#[tokio::test]
+async fn upgrade_existing_v3_database_preserves_reviews_and_isolates_legacy_posts() {
+    use sqlx::migrate::Migrator;
+    let all = sqlx::migrate!("./migrations");
+    let old = Migrator {
+        migrations: all.iter().take(3).cloned().collect::<Vec<_>>().into(),
+        ..Migrator::DEFAULT
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite:{}?mode=rwc",
+        dir.path().join("existing.db").display()
+    );
+    let db = SqlitePool::connect(&url).await.unwrap();
+    old.run(&db).await.unwrap();
+    sqlx::raw_sql(r#"
+        INSERT INTO sources(id,name,kind,config_json,enabled) VALUES('s','旧频道','telegram','{"import_only":true}',0);
+        INSERT INTO evidence(id,source_id,external_id,url,title,content_hash) VALUES('e','s','1','https://t.me/example/1','旧消息','h');
+        INSERT INTO evidence_revisions(id,evidence_id,revision,title,content_hash) VALUES('r','e',1,'旧消息','h');
+        INSERT INTO works(id,original_title) VALUES ('w','旧作品');
+        INSERT INTO patch_projects(id,work_id,canonical_name,status) VALUES ('p','w','已有项目','approved'),('old',NULL,'旧导入','archived');
+        INSERT INTO patch_versions(id,project_id,source_url,content_hash,evidence_id) VALUES ('v','p','https://example.org/1','1',NULL),('v2','p','https://example.org/2','2',NULL),('v3','old','https://example.org/3','3','e');
+        INSERT INTO telegram_publications(id,patch_version_id,chat_id,preview_text,state,response_json) VALUES('pub','v3','@example','旧消息','published','{"imported":true}');
+        INSERT INTO agent_tasks(id,kind,goal,state) VALUES('t','manual','审核旧版','waiting_review');
+        INSERT INTO agent_reviews(id,task_id,plan_json) VALUES('a','t','{"version_id":"v2","project_id":"p","work_id":"w","archive_ids":[],"normalized":{}}');
+    "#).execute(&db).await.unwrap();
+    db.close().await;
+    let db = SqlitePool::connect(&url).await.unwrap();
+    all.run(&db).await.unwrap();
+    all.run(&db).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT id FROM patch_versions WHERE visible=1")
+            .fetch_all(&db)
+            .await
+            .unwrap(),
+        ["v"]
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT links_json FROM telegram_history")
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        r#"["https://example.org/3"]"#
+    );
+    let mut env = test_support::env(None).await;
+    env.state.db = db.clone();
+    crate::agent::review::decide(
+        &env.state,
+        "a",
+        true,
+        crate::models::ReviewDecisionInput {
+            reviewer: None,
+            instructions: None,
+            corrections: json!({}),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM patch_versions WHERE visible=1")
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM telegram_publications")
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        2
+    );
+    assert!(sqlx::query("PRAGMA foreign_key_check")
+        .fetch_all(&db)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
 fn sample(dry: bool) -> Import {
     let content="\u{feff}目录\\[牌][20200202]作品[v1&v2][Windows][某组&V1.0][20210101][CHS].part1.rar\r\n\r\n增量.rar\n删除旧文件\\delete_old.py\n";
     Import {

@@ -208,6 +208,10 @@ pub struct ProjectPlan {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VersionPlan {
     #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
     pub version: Option<String>,
     #[serde(default)]
     pub applies_to: Option<String>,
