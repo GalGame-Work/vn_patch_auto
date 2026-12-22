@@ -220,7 +220,7 @@ python3 scripts/telegram_html.py /path/to/ChatExport --output target/telegram/re
 python3 scripts/verify_telegram.py /path/to/ChatExport --channel @vn_patch --output target/telegram
 ```
 
-验收目录会生成按原帖列出的 `matches.tsv`、含正文和候选依据的 `matches.jsonl` 以及需要核对的 `review.tsv`。本次 [真实频道验收](docs/PHASE1_REPORT.md) 覆盖 2,204 条普通消息，[待核对表](docs/TELEGRAM_REVIEW.tsv) 包含 203 条候选和 48 条未命中的压缩附件消息。归档合集通过种子分发，七条种子消息单列统计。清单行和频道消息都不能证明文件仍在库、内容相同或可以发布。
+验收目录会生成按原帖列出的 `matches.tsv`、含正文和候选依据的 `matches.jsonl`、需要核对的 `review.tsv`，以及首行仅在统一全半角后才命中清单的 `width.tsv`。本次 [真实频道验收](docs/PHASE1_REPORT.md) 覆盖 2,204 条普通消息，[全半角对照表](docs/TELEGRAM_WIDTH.tsv) 列出 50 条原帖与清单原名，[待核对表](docs/TELEGRAM_REVIEW.tsv) 包含 200 条候选和 48 条未命中的压缩附件消息。归档合集通过种子分发，七条种子消息单列统计。清单行和频道消息都不能证明文件仍在库、内容相同或可以发布。
 
 集成测试覆盖两个不同输入走不同工具路径：合法补丁进入 `archive.inspect -> plan.submit -> agent.finish` 并等待人工审核；体验版走 `patch.classify -> agent.finish blocked`，任务失败且不产生审核单。审核通过后验证归档持久化、纠正字段、发布预览与未配置 Telegram 时的显式失败。
 
