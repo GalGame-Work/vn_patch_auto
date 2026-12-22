@@ -29,7 +29,7 @@ export type Message = {
   external_id: string; url: string; date: string | null; text: string; links: string[];
   attachment_name: string | null; reply_to_message_id: number | null;
   analysis: {
-    status: 'clear' | 'candidate' | 'unmatched'; total: number;
+    status: 'clear' | 'candidate' | 'unmatched'; total: number; note?: string;
     candidates: { entry_id: number; file_name: string; source: string; line_no: number; reasons: string[]; score: number }[];
   };
 };

@@ -69,6 +69,7 @@
       </header>
       {#if message.reply_to_message_id}<p class="muted small">回复原帖 #{message.reply_to_message_id}</p>{/if}
       {#if message.attachment_name}<p>原帖附件 · {message.attachment_name}</p>{/if}
+      {#if message.analysis.note}<p class="muted small">{message.analysis.note}</p>{/if}
       <p class="text">{message.text || '无文字内容'}</p>
       {#each message.links as link}<p class="muted small">{link}</p>{/each}
       {#if message.entry_id}

@@ -181,6 +181,14 @@ impl Catalog {
         attachment_name: Option<&str>,
     ) -> Value {
         let post = Post::read(text, date, links, attachment_name);
+        // 种子分发说明可能引用合集内的文件名。没有独立作品线索时不生成单补丁候选。
+        if attachment_name.is_some_and(|name| name.to_ascii_lowercase().ends_with(".torrent"))
+            && post.captions.is_empty()
+            && post.ids.is_empty()
+        {
+            return json!({"status":"unmatched", "total":0, "candidates":[],
+                "note":"种子分发说明，未标明独立作品编号。保留原帖，不按文中提及的文件关联单个补丁。"});
+        }
         let mut matches = self
             .records
             .iter()
@@ -342,7 +350,6 @@ impl<'a> Post<'a> {
         if !id
             && !source
             && !filename
-            && !quoted
             && (!self.ids.is_empty() || (!title && !alias && !attachment_only))
         {
             return None;
@@ -652,7 +659,18 @@ mod tests {
             &[],
             Some("VN合集归档增量5.torrent"),
         );
-        assert_eq!(mention["status"], "candidate");
+        assert_eq!(mention["status"], "unmatched");
+        assert_eq!(mention["total"], 0);
+        assert_eq!(mention["candidates"], json!([]));
+        assert!(mention["note"].as_str().unwrap().contains("种子分发"));
+        assert_eq!(
+            catalog.match_message("增量.rar", None, &[], Some("collection.TORRENT"))["total"],
+            0
+        );
+        assert_eq!(
+            catalog.match_message(name, None, &[], Some("single.torrent"))["status"],
+            "candidate"
+        );
     }
 
     #[test]
