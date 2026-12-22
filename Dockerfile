@@ -38,6 +38,7 @@ RUN apt-get update \
 COPY --from=builder /app/target/release/vn-patch-auto /usr/local/bin/vn-patch-auto
 COPY --from=opencode /usr/local/bin/opencode /usr/local/bin/opencode
 COPY skills /app/skills
+COPY docs/ARCHIVE_ANALYSIS.md /usr/share/doc/vn-patch-auto/ARCHIVE_ANALYSIS.md
 COPY deploy/entrypoint.sh /usr/local/bin/vn-patch-entrypoint
 RUN chmod 0755 /usr/local/bin/vn-patch-entrypoint
 WORKDIR /app
