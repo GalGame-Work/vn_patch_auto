@@ -54,7 +54,7 @@
   <p class="muted small">按原帖和清单核对，明确匹配也需人工确认。可选择候选，或填写其他压缩文件的记录编号来修正。编辑后的新消息需要重新确认。</p>
   <search>
     <form class="row" method="get" action="/admin/import" aria-labelledby="links-heading" onsubmit={(e) => { e.preventDefault(); feedback = ''; refresh(); }}>
-      <input type="search" name="q" aria-label="检索频道历史" placeholder="搜索消息正文或原帖链接" bind:value={q} />
+      <input type="search" name="q" aria-label="检索频道历史" placeholder="搜索正文、附件名或原帖链接" bind:value={q} />
       <button class="btn" disabled={busy}>检索消息</button>
     </form>
   </search>
@@ -67,6 +67,8 @@
         <span class="muted small">{message.date || '原始日期未知'}</span>
         <span class="badge">{labels[message.analysis.status]}</span>
       </header>
+      {#if message.reply_to_message_id}<p class="muted small">回复原帖 #{message.reply_to_message_id}</p>{/if}
+      {#if message.attachment_name}<p>原帖附件 · {message.attachment_name}</p>{/if}
       <p class="text">{message.text || '无文字内容'}</p>
       {#each message.links as link}<p class="muted small">{link}</p>{/each}
       {#if message.entry_id}
@@ -86,8 +88,8 @@
         </div>
       {/each}
       <form class="row" method="post" action="/api/history/telegram" aria-label={`人工核对消息 ${message.external_id}`} onsubmit={(e) => { e.preventDefault(); save(message, false); }}>
-        <label>清单编号<input name="entry_id" type="text" inputmode="numeric" pattern="[1-9][0-9]*" placeholder="选择或填写编号" bind:value={choices[message.id]} required /></label>
-        <label>核对依据<input type="text" name="reason" required maxlength="500" bind:value={reasons[message.id]} placeholder="说明确认、修正或解除的原因" /></label>
+        <label>清单编号<input name="entry_id" type="text" inputmode="numeric" pattern="[1-9][0-9]*" placeholder="选择或填写编号" bind:value={choices[message.id]} disabled={busy} required /></label>
+        <label>核对依据<input type="text" name="reason" required maxlength="500" bind:value={reasons[message.id]} placeholder="说明确认、修正或解除的原因" disabled={busy} /></label>
         <button class="btn btn-primary" disabled={busy}>{message.entry_id ? '修正关联' : '确认关联'}</button>
         {#if message.entry_id}<button type="button" class="btn" disabled={busy} onclick={() => save(message, true)}>解除关联</button>{/if}
       </form>

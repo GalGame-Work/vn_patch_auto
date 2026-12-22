@@ -94,7 +94,7 @@ License terms: https://www.mozilla.org/MPL/2.0/
   </header>
 
   <div class="notice">
-    仅保存本地消息证据、日期和原始链接。可在下方核对与<a href="/admin/history">历史清单</a>的关联，导入和关联均不会发送消息。
+    保存消息证据、日期、附件名和原始链接。可在下方核对与<a href="/admin/history">历史清单</a>的关联，导入和关联均不会发送消息。
   </div>
 
   {#if feedback}
@@ -132,7 +132,7 @@ License terms: https://www.mozilla.org/MPL/2.0/
         aria-invalid={Boolean(fileError)}
         aria-describedby={fileError ? 'export-error' : 'export-help'}
       />
-      <span id="export-help" class="field-hint">在 Telegram Desktop 中导出频道聊天记录并选择 JSON 格式。</span>
+      <span id="export-help" class="field-hint">可选择 Telegram Desktop 导出的 JSON。若只有 messages.html 等分页，请先用仓库的 scripts/telegram_html.py 转换整个目录。</span>
       {#if fileError}
         <span id="export-error" class="field-error">{fileError}</span>
       {/if}

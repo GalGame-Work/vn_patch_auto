@@ -27,6 +27,7 @@ export type Preview = {
 export type Message = {
   id: number; event_id: number; entry_id: number | null; file_name: string | null; reason: string | null;
   external_id: string; url: string; date: string | null; text: string; links: string[];
+  attachment_name: string | null; reply_to_message_id: number | null;
   analysis: {
     status: 'clear' | 'candidate' | 'unmatched'; total: number;
     candidates: { entry_id: number; file_name: string; source: string; line_no: number; reasons: string[]; score: number }[];
