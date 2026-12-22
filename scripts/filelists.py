@@ -3,6 +3,7 @@
 """清单批量导入客户端和独立的固定快照验收程序。仅使用 Python 标准库。"""
 import argparse
 import collections
+import csv
 import json
 import os
 from pathlib import Path
@@ -41,11 +42,20 @@ def send(origin, token, inputs, dry):
 
 def export(result, filename):
     if filename:
-        with filename.open('w', encoding='utf-8') as output:
+        with filename.open('w', encoding='utf-8', newline='') as output:
+            tsv = filename.suffix.lower() == '.tsv'
+            if tsv:
+                writer = csv.writer(output, delimiter='\t', lineterminator='\n')
+                writer.writerow(['来源', '行号', '解析状态', '纯文件名', '异常原因'])
             for batch in result['lists']:
                 for entry in batch['issues']:
-                    print(json.dumps(dict(source=batch['source'], batch=batch['batch'], **entry),
-                                     ensure_ascii=False), file=output)
+                    if tsv:
+                        status = {'partial': '部分解析', 'unparsed': '无法解析'}[entry['status']]
+                        writer.writerow([batch['source'], entry['line_no'], status, entry['file_name'],
+                                         '、'.join(entry['fields']['issues'])])
+                    else:
+                        print(json.dumps(dict(source=batch['source'], batch=batch['batch'], **entry),
+                                         ensure_ascii=False), file=output)
     compact = {k: v for k, v in result.items() if k != 'lists'}
     compact['batches'] = [{k: v for k, v in b.items() if k not in ('issues', 'sample')} for b in result['lists']]
     print(json.dumps(compact, ensure_ascii=False, indent=2))
@@ -65,6 +75,8 @@ def snapshot(directory, local):
 
 
 def verify(directory, args):
+    if not __debug__:
+        raise RuntimeError('验收依赖断言，请关闭 Python 优化模式')
     inputs = list(snapshot(directory, args.ref))
     if not inputs:
         raise ValueError('快照中未找到清单')
@@ -95,9 +107,9 @@ def verify(directory, args):
                 return {name: conn.execute(f'SELECT count(*) FROM {name}').fetchone()[0] for name in
                         ('history_lists', 'history_entries', 'history_works', 'works', 'patch_projects',
                          'patch_versions', 'archives', 'telegram_publications', 'agent_tasks')}
-            before = counts()
+            before = list(conn.iterdump())
             preview = send(origin, token, inputs, True)
-            assert counts() == before and preview['inserted'] == 0
+            assert list(conn.iterdump()) == before and preview['inserted'] == 0
             first = send(origin, token, inputs, False)
             assert first['inserted'] == len(lines) == first['stats']['records']
             assert preview['stats'] == first['stats'] and first['stats']['archives'] == len(names)
@@ -122,19 +134,33 @@ def verify(directory, args):
                 (SELECT group_concat(vndb_id) FROM history_works WHERE entry_id=e.id)
                 FROM history_entries e WHERE e.format IN ('rar','zip','7z') ORDER BY e.id''').fetchall()
             assert [row[0] for row in rows] == names
+            id_counts = collections.Counter()
             for name, volume, group, saved in rows:
                 field = re.search(r'\[(v[0-9]+(?:&[vV][0-9]+)*)\]', name)
                 assert set(saved.split(',') if saved else []) == (set(field[1].lower().split('&')) if field else set())
+                id_counts[len(field[1].split('&')) if field else 0] += 1
                 part = re.search(r'(?i)\.part(\d+)\.', name)
                 assert volume == (int(part[1]) if part else None)
                 assert group == (name.replace(part[0], '.') if part else None)
             assert first['volume_sets'] == len({row[2] for row in rows if row[2]})
+            assert first['stats']['single_id'] == id_counts[1]
+            assert first['stats']['multiple_ids'] == sum(n for size, n in id_counts.items() if size > 1)
+            assert after['history_works'] == sum(size * n for size, n in id_counts.items())
+            assert first['stats']['volumes'] == sum(row[1] is not None for row in rows)
+            assert first['stats']['statuses'] == dict(conn.execute('SELECT status,count(*) FROM history_entries GROUP BY status'))
+            assert stats['statuses'] == dict(conn.execute('''SELECT status,count(DISTINCT file_name)
+                FROM history_entries WHERE format IN ('rar','zip','7z') GROUP BY status'''))
+            issues = [entry for batch in first['lists'] for entry in batch['issues']]
+            assert len(issues) == sum(first['stats']['statuses'].get(k, 0) for k in ('partial', 'unparsed'))
+            reasons = collections.Counter(reason.split('（', 1)[0] for row in issues for reason in row['fields']['issues'])
+            print('异常行数', len(issues), '原因分布', dict(reasons.most_common()))
             duplicate_groups = collections.Counter(collections.Counter(names).values())
             print('文件名出现次数分布', dict(sorted(duplicate_groups.items())))
             dump = list(conn.iterdump())
             repeat = send(origin, token, inputs, False)
             assert repeat['inserted'] == 0 and dump == list(conn.iterdump())
             assert conn.execute('PRAGMA foreign_key_check').fetchall() == []
+            assert conn.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
             print('快照', SNAPSHOT, '首次导入', after, '重导新增', repeat['inserted'])
             export(first, args.issues)
     finally:
@@ -147,7 +173,7 @@ def main():
     parser.add_argument('paths', type=Path, nargs='*')
     parser.add_argument('--origin', default='http://127.0.0.1:8080')
     parser.add_argument('--apply', action='store_true', help='写入指定服务，默认仅预览')
-    parser.add_argument('--issues', type=Path, help='导出异常 JSONL')
+    parser.add_argument('--issues', type=Path, help='导出异常 JSONL，扩展名 .tsv 时导出中文表格')
     parser.add_argument('--verify', action='store_true', help='使用临时数据库验证固定快照')
     parser.add_argument('--ref', type=Path, help='已有参考仓库，按提交读取 Git 对象')
     parser.add_argument('--binary', type=Path, default=ROOT / 'target/debug/vn-patch-auto')
