@@ -103,7 +103,8 @@ fn write_test_zip(state: &AppState) -> (String, String) {
 }
 
 async fn wait_state(state: &AppState, task_id: &str, expected: &[&str]) -> String {
-    for _ in 0..400 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
         let value: Option<String> = sqlx::query_scalar("SELECT state FROM agent_tasks WHERE id=?")
             .bind(task_id)
             .fetch_optional(&state.db)
@@ -114,14 +115,14 @@ async fn wait_state(state: &AppState, task_id: &str, expected: &[&str]) -> Strin
                 return value;
             }
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::task::yield_now().await;
     }
     let events =
         sqlx::query("SELECT kind,payload_json FROM agent_events WHERE task_id=? ORDER BY seq")
             .bind(task_id)
             .fetch_all(&state.db)
             .await
-            .unwrap_or_default();
+            .expect("读取超时任务轨迹失败");
     let trace = events
         .into_iter()
         .map(|row| {
@@ -263,6 +264,24 @@ fn gateway<'a>(state: &'a AppState, task: &'a str) -> tools::ToolGateway<'a> {
     }
 }
 
+async fn admin_get(state: &AppState, path: &str) -> Value {
+    use axum::body::{to_bytes, Body};
+    use tower::ServiceExt;
+    let request = axum::http::Request::get(path)
+        .header(
+            "Authorization",
+            format!("Bearer {}", state.cfg.admin_token.as_ref().unwrap()),
+        )
+        .body(Body::empty())
+        .unwrap();
+    let response = crate::routes::router(state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap()
+}
+
 #[tokio::test]
 async fn review_is_fenced_until_exit_and_decision_is_atomic() {
     let env = test_support::env(None).await;
@@ -284,16 +303,31 @@ async fn review_is_fenced_until_exit_and_decision_is_atomic() {
         .await
         .unwrap()
         .is_empty());
+    assert_eq!(admin_get(state, "/api/review").await, json!([]));
     assert!(review::decide(state, rid, true, decision()).await.is_err());
     engine::pause(state, &task).await.unwrap();
     assert!(!gw.invoke("plan.submit", plan.clone()).await.ok);
     assert!(review::decide(state, rid, false, decision()).await.is_err());
     engine::resume(state, &task).await.unwrap();
+    let detail = admin_get(state, &format!("/api/tasks/{task}")).await;
+    assert_eq!(detail["task"]["state"], "waiting_review");
+    assert_eq!(detail["tool_calls"][0]["tool_name"], "plan.submit");
+    assert_eq!(detail["review"]["id"], rid);
+    assert_eq!(admin_get(state, "/api/review").await[0]["id"], rid);
+    assert_eq!(
+        admin_get(state, "/api/reviews?state=pending").await[0]["archive_count"],
+        1
+    );
     let (a, b) = tokio::join!(
         review::decide(state, rid, true, decision()),
         review::decide(state, rid, true, decision())
     );
     assert_ne!(a.is_ok(), b.is_ok());
+    let detail = admin_get(state, &format!("/api/tasks/{task}")).await;
+    assert_eq!(detail["task"]["state"], "succeeded");
+    assert_eq!(detail["review"]["state"], "approved");
+    assert_eq!(detail["publications"][0]["state"], "preview");
+    assert_eq!(admin_get(state, "/api/review").await, json!([]));
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM telegram_publications")
             .fetch_one(&state.db)
@@ -516,7 +550,7 @@ async fn valid_input_submits_plan_then_human_review_creates_preview() {
                 .bind(&task_id)
                 .fetch_all(&state.db)
                 .await
-                .unwrap_or_default();
+                .expect("读取失败任务轨迹失败");
         let trace = events
             .into_iter()
             .map(|row| {

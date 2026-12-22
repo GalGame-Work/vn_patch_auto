@@ -163,9 +163,7 @@ impl OpenCodeRuntime {
         self.ensure_mcp_usable(ctx, &name).await
     }
 
-    /// 注册后确认 MCP 没有进入失败状态。pending/connecting 时允许继续：
-    /// 会话权限已经拒绝全部内置工具，MCP 不可用只会得到“没有工具”，
-    /// 不会退化为默认的 Shell/写文件能力。
+    /// 仅在连接完成后开始会话。失败或超时都不能退回到内置工具。
     async fn ensure_mcp_usable(
         &self,
         ctx: &AgentContext<'_>,
@@ -373,7 +371,7 @@ impl OpenCodeRuntime {
             // 避免模型在等待人工决策前继续消耗预算。
             if self.pending_review(ctx).await? {
                 self.interrupt(ctx, session_id).await;
-                let messages = self.messages(ctx, session_id).await.unwrap_or_default();
+                let messages = self.messages(ctx, session_id).await?;
                 return Ok(RuntimeOutcome {
                     status: "needs_review".into(),
                     summary: last_assistant_text(&messages)
@@ -394,10 +392,7 @@ impl OpenCodeRuntime {
                 .get("outcome")
                 .and_then(Value::as_str)
                 .unwrap_or("failed");
-            let info = self
-                .session_info(ctx, session_id)
-                .await
-                .unwrap_or_else(|_| json!({}));
+            let info = self.session_info(ctx, session_id).await?;
             let usage = usage_from_session(&info, &messages);
             let final_text = last_assistant_text(&messages);
             let summary = final_text

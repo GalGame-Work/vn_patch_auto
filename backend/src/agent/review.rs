@@ -106,17 +106,29 @@ fn review_json(row: &sqlx::sqlite::SqliteRow) -> Value {
     })
 }
 
-async fn load_review(state: &AppState, review_id: &str) -> Result<sqlx::sqlite::SqliteRow, String> {
-    sqlx::query(
-        "SELECT r.id,r.task_id,r.state,r.plan_json,r.corrections_json,r.instructions,r.reviewer,
+const REVIEW_DETAIL: &str =
+    "SELECT r.id,r.task_id,r.state,r.plan_json,r.corrections_json,r.instructions,r.reviewer,
                 r.created_at,r.decided_at,t.goal,t.kind,t.state AS task_state,t.model
-         FROM agent_reviews r JOIN agent_tasks t ON t.id=r.task_id WHERE r.id=?",
-    )
-    .bind(review_id)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|_| "读取审核单失败".to_owned())?
-    .ok_or_else(|| "审核单不存在".to_owned())
+         FROM agent_reviews r JOIN agent_tasks t ON t.id=r.task_id";
+
+pub async fn for_task(
+    db: &mut sqlx::SqliteConnection,
+    task_id: &str,
+) -> Result<Option<Value>, sqlx::Error> {
+    let row = sqlx::query(&format!("{REVIEW_DETAIL} WHERE r.task_id=?"))
+        .bind(task_id)
+        .fetch_optional(db)
+        .await?;
+    Ok(row.as_ref().map(review_json))
+}
+
+async fn load_review(state: &AppState, review_id: &str) -> Result<sqlx::sqlite::SqliteRow, String> {
+    sqlx::query(&format!("{REVIEW_DETAIL} WHERE r.id=?"))
+        .bind(review_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|_| "读取审核单失败".to_owned())?
+        .ok_or_else(|| "审核单不存在".to_owned())
 }
 
 pub async fn decide(
@@ -719,11 +731,18 @@ pub async fn publish(state: &AppState, publication_id: &str) -> Result<Value, St
         .timeout(Duration::from_secs(30))
         .send()
         .await;
-    let payload: Value = match response {
-        Ok(response) => response.json().await.unwrap_or(Value::Null),
-        Err(_) => Value::Null,
-    };
-    if payload.get("ok").and_then(Value::as_bool) != Some(true) {
+    // 未知结果保留 sending，避免把可能已送达的消息误报为拒绝并诱发重发。
+    let uncertain = "无法确认 Telegram 是否已收到请求，请人工核对频道，勿重复发送";
+    let payload: Value = response
+        .map_err(|_| uncertain)?
+        .json()
+        .await
+        .map_err(|_| uncertain)?;
+    if !payload
+        .get("ok")
+        .and_then(Value::as_bool)
+        .ok_or(uncertain)?
+    {
         let error_code = payload
             .get("error_code")
             .and_then(Value::as_i64)
