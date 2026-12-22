@@ -81,7 +81,7 @@ pub async fn set_step(
     run_id: &str,
     step: i64,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    let result=sqlx::query(
         "UPDATE agent_tasks SET step=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND state='running' AND run_id=?",
     )
     .bind(step)
@@ -89,5 +89,8 @@ pub async fn set_step(
     .bind(run_id)
     .execute(db)
     .await?;
+    if result.rows_affected() == 0 {
+        return Err(sqlx::Error::RowNotFound);
+    }
     Ok(())
 }

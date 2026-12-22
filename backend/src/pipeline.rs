@@ -147,6 +147,7 @@ pub async fn add_source(state: &AppState, input: SourceInput) -> Result<String, 
 }
 
 /// 写入一条证据。相同来源与外部 ID 只在内容变化时追加修订。
+#[cfg(test)]
 pub async fn ingest_evidence(
     state: &AppState,
     source_id: &str,
@@ -225,6 +226,7 @@ pub async fn ingest_tx(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub async fn insert_task(
     state: &AppState,
     kind: &str,
@@ -302,6 +304,7 @@ async fn insert_task_tx(
             .map_err(db_error)?;
         input["revision"] = json!(revision);
     }
+    let model = model.map(str::trim).filter(|value| !value.is_empty());
     let key = crate::tools::sha256_hex(
         json!([
             kind,
@@ -333,7 +336,7 @@ async fn insert_task_tx(
     .bind(goal)
     .bind(trigger)
     .bind(&runtime)
-    .bind(model.map(str::trim).filter(|value| !value.is_empty()))
+    .bind(model)
     .bind(input.to_string())
     .bind(instructions.trim()).bind(key)
     .execute(&mut *tx)
@@ -362,24 +365,32 @@ pub async fn create_task(state: &AppState, input: CreateTaskInput) -> Result<Cre
     .await?;
 
     let mut payload = json!({});
-    let evidence_id = if let Some(evidence_id) = input
+    let anchor = input
         .evidence_id
         .as_deref()
         .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+        .filter(|value| !value.is_empty());
+    if anchor.is_none() {
+        if let Some(source) = input.source.clone() {
+            payload["source_id"] = json!(add_source(state, source).await?);
+        }
+    }
+    let mut tx = state
+        .db
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(db_error)?;
+    let evidence_id = if let Some(evidence_id) = anchor {
         let exists: Option<String> = sqlx::query_scalar("SELECT id FROM evidence WHERE id=?")
             .bind(evidence_id)
-            .fetch_optional(&state.db)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(|_| "查询证据失败".to_owned())?;
         if exists.is_none() {
             return Err("指定的证据不存在".into());
         }
         Some(evidence_id.to_owned())
-    } else if let Some(source) = input.source.clone() {
-        let source_id = add_source(state, source).await?;
-        payload["source_id"] = json!(source_id);
+    } else if input.source.is_some() {
         None
     } else if let Some(url) = input
         .url
@@ -395,8 +406,8 @@ pub async fn create_task(state: &AppState, input: CreateTaskInput) -> Result<Cre
             .filter(|value| !value.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| parsed.host_str().unwrap_or("社区投稿").to_owned());
-        let ingested = ingest_evidence(
-            state,
+        let ingested = ingest_tx(
+            &mut tx,
             &manual_source,
             &format!("task:{url}"),
             url,
@@ -442,8 +453,9 @@ pub async fn create_task(state: &AppState, input: CreateTaskInput) -> Result<Cre
                 .map(|title| format!("处理补丁来源：{}", title.trim()))
                 .unwrap_or_else(|| "把来源记录整理为可审核的汉化补丁归档方案".into())
         });
-    let id = insert_task(
+    let id = insert_task_tx(
         state,
+        &mut tx,
         &input.kind,
         &goal,
         "manual",
@@ -453,6 +465,7 @@ pub async fn create_task(state: &AppState, input: CreateTaskInput) -> Result<Cre
         input.model.as_deref(),
     )
     .await?;
+    tx.commit().await.map_err(db_error)?;
     let task = CreatedTask {
         id: id.clone(),
         evidence_id,

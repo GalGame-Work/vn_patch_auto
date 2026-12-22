@@ -15,7 +15,7 @@ pub struct BuiltPrompt {
 
 pub async fn build(state: &AppState, task_id: &str) -> Result<BuiltPrompt, String> {
     let row = sqlx::query(
-        "SELECT kind,goal,trigger,input_json,instructions,step FROM agent_tasks WHERE id=?",
+        "SELECT kind,goal,trigger,input_json,instructions,step,runtime FROM agent_tasks WHERE id=?",
     )
     .bind(task_id)
     .fetch_optional(&state.db)
@@ -38,7 +38,8 @@ pub async fn build(state: &AppState, task_id: &str) -> Result<BuiltPrompt, Strin
 - 证据优先。不要臆造或补全来源中无法验证的信息；无法确认的字段保留 null，并在总结中说明缺口。
 - 每一步只调用一个工具，观察结构化结果，再决定下一步。不要连续臆造工具结果。
 - `plan.submit` 是你唯一允许的数据库写入工具。它只写入“待审核”记录，不代表发布。
-- 完成后调用 `agent.finish`，用 summary 说明已完成的工作、关键证据、未解决问题。
+- 可用 `history.search` 查历史文件名、作品、版本和分卷。清单和历史消息仅是线索，必须核实库存与文件内容，不能推断发布状态。
+- 补丁和安装程序禁止运行。下载后须查毒，未扫描、异常、可疑均需隔离待人工核查。当前未接入 VirusTotal，禁止自行上传或宣称安全。
 
 收录范围（必须遵守）：
 - 只收录汉化补丁：排除游戏本体、体验版/試玩版/demo/trial、纯 AI 翻译或机翻补丁。
@@ -61,11 +62,9 @@ pub async fn build(state: &AppState, task_id: &str) -> Result<BuiltPrompt, Strin
         max_tools = cfg.max_tool_calls,
         token_budget = cfg.token_budget,
         max_seconds = cfg.max_seconds,
-        runtime_note = match cfg.runtime {
-            crate::config::RuntimeKind::Native =>
-                "当前运行时：Rust 原生循环（OpenAI 兼容工具调用）。",
-            crate::config::RuntimeKind::OpenCode =>
-                "当前运行时：OpenCode（工具调用经 MCP 回到 Rust）。",
+        runtime_note = match row.get::<&str,_>("runtime") {
+            "opencode"=>"当前运行时为 OpenCode，工具调用经 MCP 回到 Rust，提交归档方案后结束会话。",
+            _=>"当前运行时为 Rust 原生循环。完成后调用 `agent.finish`，用 summary 说明关键证据和未解决问题。",
         },
         skills = if skills.is_empty() {
             String::new()

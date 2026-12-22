@@ -251,9 +251,8 @@ async fn approve_inner(
         archive_ids.first().map(String::as_str),
     )
     .await?;
-    tx.commit().await.map_err(|_| "提交审核事务失败")?;
-    let _ = crate::agent::journal::append_event(
-        &state.db,
+    crate::agent::journal::append_event(
+        &mut *tx,
         task_id,
         "review",
         &json!({
@@ -263,7 +262,9 @@ async fn approve_inner(
             "publication_id": publication.get("id"),
         }),
     )
-    .await;
+    .await
+    .map_err(|_| "记录审核决定失败")?;
+    tx.commit().await.map_err(|_| "提交审核事务失败")?;
     Ok(json!({
         "approved": true,
         "review_id": review_id,
@@ -322,16 +323,15 @@ async fn reject_inner(
     .execute(&mut *tx)
     .await
     .map_err(|_| "更新任务状态失败".to_owned())?;
-    tx.commit()
-        .await
-        .map_err(|_| "提交审核事务失败".to_owned())?;
-    let _ = crate::agent::journal::append_event(
-        &state.db,
+    crate::agent::journal::append_event(
+        &mut *tx,
         task_id,
         "review",
         &json!({"action":"reject","review_id":review_id,"reviewer":reviewer}),
     )
-    .await;
+    .await
+    .map_err(|_| "记录审核决定失败")?;
+    tx.commit().await.map_err(|_| "提交审核事务失败")?;
     Ok(json!({"approved": false, "rejected": true, "review_id": review_id}))
 }
 

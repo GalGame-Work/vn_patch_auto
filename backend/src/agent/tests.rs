@@ -394,6 +394,90 @@ async fn audit_failure_rolls_back_submission() {
 }
 
 #[tokio::test]
+async fn task_runtime_and_model_take_precedence_and_duplicate_requests_share_task() {
+    use super::{prompt, runtime};
+    let mut env = test_support::env(None).await;
+    env.state.cfg.agent.opencode.model = Some("provider/default".into());
+    let state = &env.state;
+    let id = insert_evidence(state, "补丁", "补丁更新").await;
+    let request = || {
+        pipeline::insert_task(
+            state,
+            "ingest_source",
+            "处理",
+            "manual",
+            json!({"evidence_id":id}),
+            "",
+            Some("opencode"),
+            Some("provider/custom"),
+        )
+    };
+    let (a, b) = tokio::join!(request(), request());
+    let task_id = a.unwrap();
+    assert_eq!(task_id, b.unwrap());
+    assert!(prompt::build(state, &task_id)
+        .await
+        .unwrap()
+        .system
+        .contains("当前运行时为 OpenCode"));
+    assert_eq!(
+        runtime::selected_model(&state.cfg.agent, "opencode", None),
+        "provider/default"
+    );
+    assert_eq!(
+        runtime::selected_model(&state.cfg.agent, "native", None),
+        "test-model"
+    );
+    engine::spawn(state.clone(), task_id.clone());
+    engine::spawn(state.clone(), task_id.clone());
+    wait_state(state, &task_id, &["failed"]).await;
+    let events=sqlx::query_scalar::<_,String>("SELECT payload_json FROM agent_events WHERE kind='engine' AND json_extract(payload_json,'$.event')='start'").fetch_all(&state.db).await.unwrap();
+    assert_eq!(events.len(), 1);
+    let start: Value = serde_json::from_str(&events[0]).unwrap();
+    assert_eq!(start["runtime"], "opencode");
+    assert_eq!(start["model"], "provider/custom");
+}
+
+#[tokio::test]
+async fn preview_failure_rolls_back_approval_and_changed_file_blocks_retry() {
+    let env = test_support::env(None).await;
+    let state = &env.state;
+    let id = insert_evidence(state, "补丁", "更新").await;
+    let (path, hash) = write_test_zip(state);
+    let task = running(state, &id, "归档").await;
+    let result = gateway(state, &task)
+        .invoke("plan.submit", plan_args(&id, &path, &hash))
+        .await;
+    let rid = result.data["review_id"].as_str().unwrap();
+    engine::recover(state).await.unwrap();
+    sqlx::query("CREATE TRIGGER stop_preview BEFORE INSERT ON telegram_publications BEGIN SELECT RAISE(ABORT,'stop'); END").execute(&state.db).await.unwrap();
+    assert!(review::decide(state, rid, true, decision()).await.is_err());
+    sqlx::query("DROP TRIGGER stop_preview")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    std::fs::write(state.sandbox.resolve_read(&path).unwrap(), b"modified").unwrap();
+    assert!(review::decide(state, rid, true, decision())
+        .await
+        .unwrap_err()
+        .contains("变化"));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM works")
+            .fetch_one(&state.db)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        review::list(state, Some("pending"), 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn valid_input_submits_plan_then_human_review_creates_preview() {
     let mock = mock_model().await;
     let env = test_support::env(Some(mock.base_url.clone())).await;

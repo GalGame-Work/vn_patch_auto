@@ -80,7 +80,7 @@ async fn run_claimed(state: &AppState, task_id: &str, token: &str) {
                     Err(e) => break Err(RuntimeError::new("db_error", e.to_string())),
                 }
                 attempt += 1;
-                let _ = journal::append_event(
+                if let Err(e) = journal::append_event(
                     &state.db,
                     task_id,
                     "retry",
@@ -91,7 +91,10 @@ async fn run_claimed(state: &AppState, task_id: &str, token: &str) {
                         "message": error.message,
                     }),
                 )
-                .await;
+                .await
+                {
+                    break Err(RuntimeError::new("db_error", e.to_string()));
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(
                     1_000u64 * (1u64 << attempt),
                 ))
@@ -113,13 +116,16 @@ async fn run_claimed(state: &AppState, task_id: &str, token: &str) {
             }
         }
     }
-    let _ = journal::append_event(
+    if let Err(e) = journal::append_event(
         &state.db,
         task_id,
         "engine",
-        &json!({"elapsed_ms": started.elapsed().as_millis() as u64}),
+        &json!({"elapsed_ms": started.elapsed().as_millis() as u64,"run_id":token}),
     )
-    .await;
+    .await
+    {
+        warn!(task_id, "记录耗时失败：{e}");
+    }
 }
 
 async fn execute(
@@ -150,14 +156,14 @@ async fn execute(
         system: built.system,
         user: built.user,
         tools: tools::specs(&PermissionProfile::ingest()),
-        model: runtime::selected_model(&state.cfg.agent, task_model.as_deref()),
+        model: runtime::selected_model(&state.cfg.agent, &runtime_kind, task_model.as_deref()),
     };
     let runtime: Arc<dyn AgentRuntime> = match runtime_kind.as_str() {
         "opencode" => Arc::new(super::opencode::OpenCodeRuntime),
         "native" => Arc::new(super::native::NativeRuntime),
         _ => runtime::build(&state.cfg.agent),
     };
-    let _ = journal::append_event(
+    journal::append_event(
         &state.db,
         task_id,
         "engine",
@@ -170,7 +176,8 @@ async fn execute(
             "input": serde_json::from_str::<Value>(&input_json).unwrap_or(Value::Null),
         }),
     )
-    .await;
+    .await
+    .map_err(|e| RuntimeError::new("db_error", e.to_string()))?;
 
     let cancel = state
         .tasks
@@ -341,25 +348,28 @@ pub async fn append_instruction(
     if instruction.is_empty() || instruction.chars().count() > 4_000 {
         return Err("指令不能为空且不能超过 4000 字符".into());
     }
+    let mut tx = state.db.begin().await.map_err(|_| "创建指令事务失败")?;
     let updated = sqlx::query(
         "UPDATE agent_tasks SET instructions=CASE WHEN instructions='' THEN ? ELSE instructions || '\n' || ? END,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND state NOT IN ('succeeded','rejected','cancelled')",
     )
     .bind(instruction)
     .bind(instruction)
     .bind(task_id)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await
     .map_err(|_| "追加指令失败".to_owned())?;
     if updated.rows_affected() == 0 {
         return Err("任务已结束，无法追加指令".into());
     }
-    let _ = journal::append_event(
-        &state.db,
+    journal::append_event(
+        &mut *tx,
         task_id,
         "instruction",
         &json!({"instruction": instruction}),
     )
-    .await;
+    .await
+    .map_err(|_| "指令审计失败")?;
+    tx.commit().await.map_err(|_| "指令提交失败")?;
     // 暂停中的任务收到指令后不自动继续，由人工点击恢复。
     Ok(())
 }

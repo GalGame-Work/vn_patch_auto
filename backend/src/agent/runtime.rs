@@ -111,11 +111,13 @@ pub fn build(cfg: &AgentConfig) -> Arc<dyn AgentRuntime> {
     }
 }
 
-pub fn selected_model(cfg: &AgentConfig, task_model: Option<&str>) -> String {
+pub fn selected_model(cfg: &AgentConfig, runtime: &str, task_model: Option<&str>) -> String {
     task_model
         .map(str::to_owned)
-        .or_else(|| cfg.model.clone())
-        .or_else(|| cfg.opencode.model.clone())
+        .or_else(|| match runtime {
+            "opencode" => cfg.opencode.model.clone().or_else(|| cfg.model.clone()),
+            _ => cfg.model.clone(),
+        })
         .unwrap_or_else(|| "unknown".into())
 }
 

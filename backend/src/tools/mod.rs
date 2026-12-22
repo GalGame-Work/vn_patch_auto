@@ -654,9 +654,9 @@ pub struct ToolGateway<'a> {
 
 impl<'a> ToolGateway<'a> {
     pub async fn invoke(&self, name: &str, args: Value) -> ToolOutcome {
-        let Some(spec) = spec(name) else {
+        if spec(name).is_none() {
             return ToolOutcome::fail("unknown_tool", format!("未知工具：{name}"));
-        };
+        }
         let risk = name_risk(name).unwrap_or(Risk::Read);
         if !self.profile.allows(risk) {
             return ToolOutcome::fail(
@@ -689,46 +689,31 @@ impl<'a> ToolGateway<'a> {
             Err(_) => return ToolOutcome::fail("db_error", "无法校验运行状态"),
         }
         let idem = is_idempotent(name).then(|| idempotency_key(self.run_id, name, &args));
-        if let Some(key) = idem.as_deref() {
-            if let Ok(Some(stored)) = sqlx::query_scalar::<_, String>(
+        let cached = if let Some(key) = idem.as_deref() {
+            match sqlx::query_scalar::<_, String>(
                 "SELECT result_json FROM tool_idempotency WHERE key=?",
             )
             .bind(key)
             .fetch_optional(&self.state.db)
             .await
             {
-                if let Ok(outcome) = serde_json::from_str::<ToolOutcome>(&stored) {
-                    let mut cached = outcome;
-                    cached.warnings.push("命中幂等缓存，未重复执行".into());
-                    if let Err(error) = journal::record_tool_call(
-                        &self.state.db,
-                        self.task_id,
-                        name,
-                        &args,
-                        &cached.as_value(),
-                        cached.ok,
-                        cached.error_code(),
-                        0,
-                        Some(key),
-                    )
-                    .await
-                    {
-                        return ToolOutcome::fail("audit_failed", error.to_string());
-                    }
-                    let _ = journal::append_event(
-                        &self.state.db,
-                        self.task_id,
-                        "tool",
-                        &json!({"tool": name, "cached": true, "ok": cached.ok}),
-                    )
-                    .await;
-                    return cached;
-                }
+                Ok(Some(stored)) => match serde_json::from_str::<ToolOutcome>(&stored) {
+                    Ok(out) => Some(out),
+                    Err(_) => return ToolOutcome::fail("db_error", "缓存结果损坏"),
+                },
+                Ok(None) => None,
+                Err(_) => return ToolOutcome::fail("db_error", "读取幂等缓存失败"),
             }
-        }
+        } else {
+            None
+        };
 
         let started = Instant::now();
-        let outcome = if name == "plan.submit" {
+        let cache_hit = cached.is_some();
+        let outcome = if let Some(mut result) = cached {
+            result.warnings.push("命中幂等缓存，未重复执行".into());
+            result
+        } else if name == "plan.submit" {
             let result = plan::submit(self.state, self.task_id, self.run_id, &args, started).await;
             // 成功调用已与方案一起记录。失败调用走通用审计。
             if result.ok {
@@ -740,22 +725,26 @@ impl<'a> ToolGateway<'a> {
         };
         let duration = started.elapsed().as_millis() as u64;
 
-        if outcome.ok {
+        let audit=async {
+        let mut tx=self.state.db.begin_with("BEGIN IMMEDIATE").await?;
+        let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agent_tasks WHERE id=? AND state='running' AND run_id=?)").bind(self.task_id).bind(self.run_id).fetch_one(&mut *tx).await?;
+        if !active {return Err(sqlx::Error::RowNotFound);}
+        if outcome.ok && !cache_hit {
             if let Some(key) = idem.as_deref() {
-                let _ = sqlx::query(
+                sqlx::query(
                     "INSERT OR REPLACE INTO tool_idempotency(key,task_id,tool_name,result_json) VALUES (?,?,?,?)",
                 )
                 .bind(key)
                 .bind(self.task_id)
                 .bind(name)
                 .bind(outcome.as_value().to_string())
-                .execute(&self.state.db)
-                .await;
+                .execute(&mut *tx)
+                .await?;
             }
         }
 
-        if let Err(error) = journal::record_tool_call(
-            &self.state.db,
+        journal::record_tool_call(
+            &mut *tx,
             self.task_id,
             name,
             &args,
@@ -765,25 +754,31 @@ impl<'a> ToolGateway<'a> {
             duration,
             idem.as_deref(),
         )
-        .await
-        {
-            return ToolOutcome::fail("audit_failed", error.to_string());
-        }
-        let _ = journal::append_event(
-            &self.state.db,
+        .await?;
+        journal::append_event(
+            &mut *tx,
             self.task_id,
             "tool",
             &json!({
                 "tool": name,
-                "risk": spec.risk,
+                "risk": risk.as_str(),"cached":cache_hit,
                 "ok": outcome.ok,
                 "duration_ms": duration,
                 "error_code": outcome.error_code(),
                 "evidence": outcome.evidence,
             }),
         )
-        .await;
-        outcome
+        .await?;
+        tx.commit().await
+        }.await;
+        match audit {
+            Ok(()) => outcome,
+            Err(sqlx::Error::RowNotFound) => ToolOutcome::fail("task_not_running", "运行已结束"),
+            Err(e) => {
+                tracing::error!(%e,"工具审计失败");
+                ToolOutcome::fail("audit_failed", "工具审计失败")
+            }
+        }
     }
 }
 
