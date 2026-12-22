@@ -4,10 +4,11 @@ use chrono::NaiveDate;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
+use unicode_normalization::{char::decompose_compatible, UnicodeNormalization};
 
 static FIELD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\[［]([^\[\]［］]*)[\]］]").unwrap());
-static VOLUME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\.part([0-9]+)$").unwrap());
+static VOLUME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^part([0-9]+)$").unwrap());
 static IDS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^v[0-9]+(?:\s*[&＆,，、+]\s*v[0-9]+)*$").unwrap());
 static VERSION: LazyLock<Regex> =
@@ -44,6 +45,22 @@ pub struct Entry {
     pub volume_set: Option<String>,
     pub volume_no: Option<u32>,
     pub fields: Fields,
+}
+
+/// 只展开全半角字符，再合成片假名浊音等组合字符。保留标点、圈号、罗马数字和大小写。
+/// 仅用于比对或识别后缀，必须先切分原始路径，以免把署名中的 `／` 当成目录分隔符。
+pub(crate) fn fold_width(value: &str) -> String {
+    if value.is_ascii() {
+        return value.to_owned();
+    }
+    let mut folded = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\u{3000}' | '\u{ff01}'..='\u{ffee}' => decompose_compatible(c, |ch| folded.push(ch)),
+            _ => folded.push(c),
+        }
+    }
+    folded.nfc().collect()
 }
 
 fn missing(value: &str) -> bool {
@@ -100,7 +117,7 @@ fn credits(value: &str, f: &mut Fields) {
     }
 }
 
-fn parse_fields(stem: &str, f: &mut Fields) {
+pub(crate) fn parse_fields(stem: &str, f: &mut Fields) {
     let cleaned = stem.replace(['\u{200b}', '\u{feff}'], "");
     if cleaned != stem {
         f.issues.push("字段含不可见字符".into());
@@ -239,8 +256,8 @@ pub fn parse(line_no: usize, raw: &str) -> Entry {
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or_default();
-    let (mut stem, extension) = name.rsplit_once('.').unwrap_or((name, ""));
-    let format = extension.to_ascii_lowercase();
+    let (mut stem, extension) = name.rsplit_once(['.', '．']).unwrap_or((name, ""));
+    let format = fold_width(extension).to_ascii_lowercase();
     let mut entry = Entry {
         line_no,
         raw_line: raw.into(),
@@ -261,14 +278,15 @@ pub fn parse(line_no: usize, raw: &str) -> Entry {
         }
         return entry;
     }
-    if let Some(cap) = VOLUME.captures(stem) {
-        let prefix = &stem[..cap.get(0).unwrap().start()];
-        entry.volume_set = Some(format!("{prefix}.{}", entry.format));
-        entry.volume_no = cap[1].parse().ok().filter(|n| *n > 0);
-        if entry.volume_no.is_none() {
-            entry.fields.issues.push("无效分卷号".into());
+    if let Some((prefix, suffix)) = stem.rsplit_once(['.', '．']) {
+        if let Some(cap) = VOLUME.captures(&fold_width(suffix)) {
+            entry.volume_set = Some(format!("{prefix}.{}", entry.format));
+            entry.volume_no = cap[1].parse().ok().filter(|n| *n > 0);
+            if entry.volume_no.is_none() {
+                entry.fields.issues.push("无效分卷号".into());
+            }
+            stem = prefix;
         }
-        stem = prefix;
     }
     parse_fields(stem, &mut entry.fields);
     entry.status = if entry.fields.issues.is_empty() {
@@ -295,6 +313,23 @@ pub fn directory_marker(raw: &str, parents: &std::collections::HashSet<&str>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn width_keys_preserve_symbols_and_original_archive_names() {
+        assert_eq!(fold_width("Ａｂ３　ｶﾞｯﾂﾎﾟｰｽﾞ！？／："), "Ab3 ガッツポーズ!?/:");
+        assert_ne!(fold_width("①Ⅳ"), fold_width("1IV"));
+        assert_ne!(fold_width("Ｒｅｗｒｉｔｅ＋"), fold_width("Rewrite"));
+        let stem = "[社][20220101]Ａ／Ｂ[v1][Windows][Can／need][20230101][CHS]";
+        let name = format!("{stem}．ｐａｒｔ０２．ＲＡＲ");
+        let raw = format!("目录/{name}");
+        let entry = parse(1, &raw);
+        assert_eq!(entry.raw_line, raw);
+        assert_eq!(entry.file_name, name);
+        assert_eq!(entry.volume_no, Some(2));
+        assert_eq!(entry.volume_set, Some(format!("{stem}.rar")));
+        assert_eq!(entry.fields.title.as_deref(), Some("Ａ／Ｂ"));
+        assert_eq!(entry.fields.groups, ["Can／need"]);
+    }
+
     #[test]
     fn missing_or_reordered_platform_does_not_shift_other_fields() {
         let parse_tail = |tail: &str| {

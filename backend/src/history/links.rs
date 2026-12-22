@@ -3,7 +3,7 @@
 use crate::{
     archive_index::{
         bad, db_error,
-        parser::{self, Fields},
+        parser::{self, fold_width, Fields},
         Error,
     },
     state::AppState,
@@ -71,7 +71,9 @@ pub struct Page {
 struct Record {
     id: i64,
     name: String,
+    name_key: String,
     stem: String,
+    stem_key: String,
     title: String,
     volume: Option<u32>,
     source: String,
@@ -81,6 +83,7 @@ struct Record {
 
 struct Caption<'a> {
     line: &'a str,
+    key: String,
     title: String,
     fields: Fields,
 }
@@ -102,14 +105,15 @@ impl Caption<'_> {
 }
 
 struct Post<'a> {
-    text: &'a str,
+    text: String,
     links: &'a [String],
     day: Option<String>,
-    attachment_name: Option<&'a str>,
+    torrent: bool,
     attachment: Option<Attachment>,
     captions: Vec<Caption<'a>>,
     notice: bool,
     filenames: HashSet<&'a str>,
+    filename_keys: HashSet<String>,
     ids: HashSet<String>,
     plain: String,
     lower: String,
@@ -127,8 +131,20 @@ impl Catalog {
         let mut catalog = Catalog::default();
         let rows=sqlx::query("SELECT e.id,e.file_name,e.fields_json,l.source,e.line_no,e.volume_no,COALESCE(e.volume_set,e.file_name) base FROM history_entries e JOIN history_lists l ON l.id=e.list_id WHERE e.format IN ('rar','zip','7z') ORDER BY e.id").fetch_all(&mut *db).await.map_err(db_error)?;
         for row in rows {
-            let fields: Fields =
-                serde_json::from_str(row.get("fields_json")).map_err(|_| bad("清单字段无效"))?;
+            let name = row.get::<&str, _>("file_name");
+            let stem = row
+                .get::<&str, _>("base")
+                .rsplit_once(['.', '．'])
+                .map_or("", |p| p.0);
+            let stem_key = fold_width(stem);
+            // 在内存中与频道标题按同一规则解析，既有清单无需重导，原始字段不改写。
+            let fields: Fields = if stem_key == stem {
+                serde_json::from_str(row.get("fields_json")).map_err(|_| bad("清单字段无效"))?
+            } else {
+                let mut fields = Fields::default();
+                parser::parse_fields(&stem_key, &mut fields);
+                fields
+            };
             let title = fields.title.as_deref().map(normalize).unwrap_or_default();
             if fields.vndb_ids.len() == 1 && !title.is_empty() {
                 catalog
@@ -139,13 +155,11 @@ impl Catalog {
             }
             catalog.records.push(Record {
                 id: row.get("id"),
-                name: row.get("file_name"),
+                name: name.to_owned(),
+                name_key: fold_width(name),
                 title,
-                stem: row
-                    .get::<&str, _>("base")
-                    .rsplit_once('.')
-                    .map_or("", |p| p.0)
-                    .to_owned(),
+                stem: stem.to_owned(),
+                stem_key,
                 volume: row.get("volume_no"),
                 fields,
                 source: row.get("source"),
@@ -182,10 +196,7 @@ impl Catalog {
     ) -> Value {
         let post = Post::read(text, date, links, attachment_name);
         // 种子分发说明可能引用合集内的文件名。没有独立作品线索时不生成单补丁候选。
-        if attachment_name.is_some_and(|name| name.to_ascii_lowercase().ends_with(".torrent"))
-            && post.captions.is_empty()
-            && post.ids.is_empty()
-        {
+        if post.torrent && post.captions.is_empty() && post.ids.is_empty() {
             return json!({"status":"unmatched", "total":0, "candidates":[],
                 "note":"种子分发说明，未标明独立作品编号。保留原帖，不按文中提及的文件关联单个补丁。"});
         }
@@ -218,30 +229,39 @@ impl<'a> Post<'a> {
         static VER: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"(?i)(?:版本\s*[:：]?\s*v?|\bV)([0-9]+(?:\.[0-9]+)*[a-z]?)\b").unwrap()
         });
-        let attachment = attachment_name.and_then(Attachment::parse);
+        let attachment_key = attachment_name.map(fold_width);
+        let attachment = attachment_key.as_deref().and_then(Attachment::parse);
+        let torrent =
+            attachment_key.is_some_and(|name| name.to_ascii_lowercase().ends_with(".torrent"));
         let captions = text
             .lines()
             .map(str::trim)
+            .filter(|line| line.starts_with(['[', '［']))
             .filter_map(|line| {
-                let fields = parser::caption(line)?;
+                let key = fold_width(line);
+                let fields = parser::caption(&key)?;
                 Some(Caption {
                     line,
+                    key,
                     title: normalize(fields.title.as_deref()?),
                     fields,
                 })
             })
             .collect::<Vec<_>>();
+        let filenames = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.contains(['.', '．']))
+            .chain(attachment_name)
+            .collect::<HashSet<_>>();
+        let filename_keys = filenames.iter().map(|name| fold_width(name)).collect();
+        let text = fold_width(text);
         // 多行改名说明、合集或删除通知只能提供候选。标题外的引用不能覆盖正式字段。
         let notice = captions.len() > 1
             || ["已删除", "已撤回", "TODO"]
                 .iter()
                 .any(|s| text.trim_start().starts_with(s))
             || attachment_name.is_some() && attachment.is_none();
-        let filenames = text
-            .lines()
-            .map(str::trim)
-            .filter(|line| line.contains('.'))
-            .collect::<HashSet<_>>();
         let joined = format!("{text}\n{}", links.join("\n"));
         let mut ids = HashSet::new();
         for captures in ID.captures_iter(&joined) {
@@ -257,9 +277,9 @@ impl<'a> Post<'a> {
             );
         }
         // VNDB 网址或编号中的 v100 不是版本号。实体链接只用于认作品，不参与版本匹配。
-        let version_text = ID.replace_all(text, " ");
+        let version_text = ID.replace_all(&text, " ");
         let day = date.and_then(|s| s.get(..10)).map(|s| s.replace('-', ""));
-        let plain = normalize(text);
+        let plain = normalize(&text);
         let lower = text.to_lowercase();
         let versions: HashSet<_> = VER
             .captures_iter(&version_text)
@@ -269,11 +289,12 @@ impl<'a> Post<'a> {
             text,
             links,
             day,
-            attachment_name,
+            torrent,
             attachment,
             captions,
             notice,
             filenames,
+            filename_keys,
             ids,
             plain,
             lower,
@@ -304,25 +325,30 @@ impl<'a> Post<'a> {
         let attachment = self.attachment.as_ref();
         let volume = attachment.and_then(|a| a.volume);
         let f = &r.fields;
-        let caption = self.captions.iter().find(|c| c.line == r.stem).or_else(|| {
-            self.captions
-                .iter()
-                .find(|c| c.fields.vndb_ids.iter().any(|id| f.vndb_ids.contains(id)))
-        });
+        let caption = self
+            .captions
+            .iter()
+            .find(|c| c.key == r.stem_key)
+            .or_else(|| {
+                self.captions
+                    .iter()
+                    .find(|c| c.fields.vndb_ids.iter().any(|id| f.vndb_ids.contains(id)))
+            });
         let id = if self.captions.is_empty() {
             f.vndb_ids.iter().any(|v| self.ids.contains(v))
         } else {
             caption.is_some()
         };
-        let filename =
-            self.attachment_name == Some(&r.name) || self.filenames.contains(r.name.as_str());
+        let filename = self.filename_keys.contains(&r.name_key);
         if !self.captions.is_empty() && !id && !filename {
             return None;
         }
-        let quoted = !filename && self.captions.is_empty() && self.text.contains(&r.name);
+        let quoted = !filename && self.captions.is_empty() && self.text.contains(&r.name_key);
         let structured = caption.map(|c| &c.fields);
-        let exact = caption.is_some_and(|c| c.line == r.stem);
-        let first = exact && self.captions[0].line == r.stem;
+        let matching_stem = caption.filter(|c| c.key == r.stem_key);
+        let first = self.captions.first().is_some_and(|c| c.key == r.stem_key);
+        let width_stem = matching_stem.is_some_and(|c| c.line != r.stem);
+        let width_filename = filename && !self.filenames.contains(r.name.as_str());
         let title = caption.map_or_else(
             || self.mentions(&r.title),
             |c| !c.title.is_empty() && c.title == r.title,
@@ -399,14 +425,38 @@ impl<'a> Post<'a> {
             (title, 4, "作品标题"),
             (alias, 3, "作品别名"),
             (source, 5, "已审作品来源链接"),
-            (filename, 10, "完整文件名"),
+            (
+                filename,
+                10,
+                if width_filename {
+                    "完整文件名全半角统一后一致"
+                } else {
+                    "完整文件名"
+                },
+            ),
             (quoted, 0, "正文引用文件名，需核对上下文"),
             (group, 3, "汉化组"),
             (version, 2, "版本"),
             (platform, 1, "平台"),
             (published, 2, "消息日期与汉化日"),
-            (first, 12, "首条归档标题与清单去卷号、扩展名后完全一致"),
-            (exact && !first, 6, "另一个归档标题完全一致"),
+            (
+                first,
+                12,
+                if width_stem {
+                    "首条归档标题全半角统一后一致"
+                } else {
+                    "首条归档标题与清单去卷号、扩展名后完全一致"
+                },
+            ),
+            (
+                matching_stem.is_some() && !first,
+                6,
+                if width_stem {
+                    "另一个归档标题全半角统一后一致"
+                } else {
+                    "另一个归档标题完全一致"
+                },
+            ),
             (release, 2, "发售日"),
             (translated, 3, "标题标注汉化日"),
             (language, 1, "语言"),
@@ -421,7 +471,9 @@ impl<'a> Post<'a> {
             .filter(|s| s.0)
             .map(|s| s.2)
             .collect::<Vec<_>>();
-        let score = signals.iter().filter(|s| s.0).map(|s| s.1).sum::<i32>();
+        // 全名和标题同时存在宽度差异也只扣一分，避免仅凭字形差异跨过两分的明确匹配门槛。
+        let score = signals.iter().filter(|s| s.0).map(|s| s.1).sum::<i32>()
+            - i32::from(width_stem || width_filename);
         let strong = !metadata_conflict
             && !attachment_conflict
             && !self.notice
@@ -557,6 +609,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn width_equivalence_resolves_credits_without_overriding_conflicts() {
+        let env = test_support::env(None).await;
+        // @vn_patch #2532。频道署名用半角斜线，清单用全角斜线。
+        let post =
+            "[インテグラル][20251231]カタネガイ[v55892][Windows][Can/need&V1.03][20260101][CHS]";
+        let file = "【Can／need】カタネガイ.rar";
+        let name = format!("{}.rar", post.replace('/', "／"));
+        let catalog = index(
+            &env.state,
+            &[name.clone(), name.replace("Can／need", "Canneed")],
+        )
+        .await;
+        let result = catalog.match_message(post, None, &[], Some(file));
+        assert_eq!(result["status"], "clear");
+        let top = &result["candidates"][0];
+        assert_eq!(top["file_name"], name);
+        assert!(top["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("首条归档标题全半角统一后一致")));
+        assert!(result["candidates"][1]["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("作品或补丁字段冲突")));
+        for conflict in [
+            post.replace("1.03", "１．０４"),
+            post.replace("Windows", "Ｌｉｎｕｘ"),
+            post.replace("CHS", "ＣＨＴ"),
+            format!("{post}\n->\n{post}"),
+        ] {
+            assert_eq!(
+                catalog.match_message(&conflict, None, &[], Some(file))["status"],
+                "candidate"
+            );
+        }
+        assert_eq!(
+            catalog.match_message(
+                &post.replace("v55892", "ｖ５５８９３"),
+                None,
+                &[],
+                Some(file)
+            )["total"],
+            0
+        );
+        let loose = "【Ｃａｎ／ｎｅｅｄ】ｶﾀﾈｶﾞｲ ［ｖ５５８９２］ 版本 Ｖ１．０３";
+        assert_eq!(
+            catalog.match_message(loose, None, &[], Some(file))["status"],
+            "clear"
+        );
+        assert_eq!(
+            catalog.match_message(&loose.replace('３', "４"), None, &[], Some(file))["status"],
+            "candidate"
+        );
+    }
+
+    #[tokio::test]
+    async fn width_keys_match_both_directions_keep_volumes_and_prefer_verbatim_evidence() {
+        let env = test_support::env(None).await;
+        let wide = "［社］［２００１０１０１］ｶﾞｰﾙ　Ａ！［ｖ４２］［Ｗｉｎｄｏｗｓ］［甲組＆Ｖ１．２］［２０２５０１０１］［ＣＨＳ］";
+        let plain = "[社][20010101]ガール A![v42][Windows][甲組&V1.2][20250101][CHS]";
+        let catalog = index(
+            &env.state,
+            &[
+                format!("{wide}.part1.rar"),
+                format!("{wide}．ｐａｒｔ２．ｒａｒ"),
+            ],
+        )
+        .await;
+        let result = catalog.match_message(plain, None, &[], Some("【甲組】ガール A!.part2.rar"));
+        assert_eq!(result["status"], "clear");
+        assert_eq!(result["candidates"][0]["line_no"], 2);
+        let result = catalog.match_message(
+            wide,
+            None,
+            &[],
+            Some("【甲組】ｶﾞｰﾙ　Ａ！．ｐａｒｔ３．ｒａｒ"),
+        );
+        assert_eq!(result["status"], "candidate");
+        let name = format!("{plain}.part1.rar");
+        let result = catalog.match_message("", None, &[], Some(&name));
+        assert_eq!(result["status"], "clear");
+        assert_eq!(result["candidates"][0]["line_no"], 1);
+        assert!(result["candidates"][0]["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("完整文件名全半角统一后一致")));
+        assert_eq!(
+            catalog.match_message(&format!("提到 {name}"), None, &[], None)["status"],
+            "candidate"
+        );
+        assert_eq!(
+            catalog.match_message("无作品编号", None, &[], Some("合集．ｔｏｒｒｅｎｔ"))["total"],
+            0
+        );
+
+        let catalog = index(&env.state, std::slice::from_ref(&name)).await;
+        for (text, file, expected) in [
+            (plain, name.as_str(), 3),
+            (wide, "【甲組】ｶﾞｰﾙ　Ａ！．ｐａｒｔ１．ｒａｒ", 1),
+        ] {
+            let result = catalog.match_message(text, None, &[], Some(file));
+            assert_eq!(result["status"], "candidate");
+            assert_eq!(result["candidates"][0]["entry_id"], expected);
+        }
+    }
+
+    #[tokio::test]
     async fn channel_titles_separate_editions_credits_and_change_notices() {
         let env = test_support::env(None).await;
         // @vn_patch #39、#2702、#2667。正文引用的旧版署名不能填补 NO DATA。
@@ -680,7 +839,9 @@ mod tests {
             records: vec![Record {
                 id: 1,
                 name: name.into(),
+                name_key: fold_width(name),
                 stem: name.trim_end_matches(".rar").into(),
+                stem_key: fold_width(name.trim_end_matches(".rar")),
                 title: "月之歌".into(),
                 volume: None,
                 source: "测试".into(),
