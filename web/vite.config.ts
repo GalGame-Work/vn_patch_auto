@@ -2,6 +2,7 @@
 // License terms: https://www.mozilla.org/MPL/2.0/
 
 import { sveltekit } from '@sveltejs/kit/vite';
+import adapter from '@sveltejs/adapter-node';
 import { defineConfig, loadEnv } from 'vite';
 
 // 开发模式下把 /api 代理到后端，避免本地跨域。
@@ -11,7 +12,7 @@ export default defineConfig(({ mode }) => {
   const origin = env.BACKEND_ORIGIN || 'http://127.0.0.1:8080';
 
   return {
-    plugins: [sveltekit()],
+    plugins: [sveltekit({ adapter: adapter() })],
     server: {
       proxy: {
         '/api': {

@@ -23,8 +23,8 @@ License terms: https://www.mozilla.org/MPL/2.0/
         <span>VN 补丁工具</span>
       </a>
       <nav class="site-nav" aria-label="主导航">
-        <a href="/search" class:active={isActive('/search')}>补丁搜索</a>
-        <a href="/admin" class:active={isActive('/admin')}>管理后台</a>
+        <a href="/search" class={{ active: isActive('/search') }}>补丁搜索</a>
+        <a href="/admin" class={{ active: isActive('/admin') }}>管理后台</a>
       </nav>
     </div>
   </header>

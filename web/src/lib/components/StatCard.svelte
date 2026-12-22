@@ -14,7 +14,7 @@ License terms: https://www.mozilla.org/MPL/2.0/
   let { label, value, hint = '', tone = 'default' }: Props = $props();
 </script>
 
-<div class="stat-card" class:warn={tone === 'warn'} class:muted={tone === 'muted'}>
+<div class={['stat-card',{ warn: tone === 'warn', muted: tone === 'muted' }]}>
   <span class="stat-label">{label}</span>
   <strong class="stat-value">{value === null ? '—' : value}</strong>
   {#if hint}

@@ -4,8 +4,10 @@ License terms: https://www.mozilla.org/MPL/2.0/
 -->
 
 <script lang="ts">
-  import { ApiError, importTelegramHistory } from '$lib/api';
-  import StatusMessage from '$components/StatusMessage.svelte';
+  import { ApiError, importTelegramHistory } from '#lib/api.ts';
+  import HistoryLinks from '#lib/components/HistoryLinks.svelte';
+  let revision = $state(0);
+  import StatusMessage from '#lib/components/StatusMessage.svelte';
 
   const MAX_FILE_BYTES = 45 * 1024 * 1024;
   const MAX_MESSAGES = 5000;
@@ -64,6 +66,7 @@ License terms: https://www.mozilla.org/MPL/2.0/
     submitting = true;
     try {
       const result = await importTelegramHistory({ channel: channel.trim(), export: exportData });
+      revision++;
       feedback = {
         tone: 'success',
         message: `导入完成：建立 ${result.imported} 条历史索引，跳过 ${result.skipped} 条；没有向频道发送消息。`
@@ -91,7 +94,7 @@ License terms: https://www.mozilla.org/MPL/2.0/
   </header>
 
   <div class="notice">
-    导入会建立本地游戏补丁索引，并保留频道消息编号以便后续手动更新。此操作不会调用 Telegram Bot API，也不会向频道重新发布消息。
+    仅保存本地消息证据、日期和原始链接。可在下方核对与<a href="/admin/history">历史清单</a>的关联，导入和关联均不会发送消息。
   </div>
 
   {#if feedback}
@@ -143,6 +146,7 @@ License terms: https://www.mozilla.org/MPL/2.0/
       {submitting ? '正在导入…' : '导入历史索引'}
     </button>
   </form>
+  {#key revision}<HistoryLinks />{/key}
 </div>
 
 <style>

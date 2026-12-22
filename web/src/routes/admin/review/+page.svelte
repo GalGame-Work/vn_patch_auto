@@ -5,12 +5,12 @@ License terms: https://www.mozilla.org/MPL/2.0/
 
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { ApiError, approveReview, getReviewQueue, rejectReview } from '$lib/api';
-  import { normalizeReview, pickArray } from '$lib/normalize';
-  import { createResource } from '$lib/resource.svelte';
-  import EmptyState from '$components/EmptyState.svelte';
-  import Loading from '$components/Loading.svelte';
-  import StatusMessage from '$components/StatusMessage.svelte';
+  import { ApiError, approveReview, getReviewQueue, rejectReview } from '#lib/api.ts';
+  import { normalizeReview, pickArray } from '#lib/normalize.ts';
+  import { createResource } from '#lib/resource.svelte.ts';
+  import EmptyState from '#lib/components/EmptyState.svelte';
+  import Loading from '#lib/components/Loading.svelte';
+  import StatusMessage from '#lib/components/StatusMessage.svelte';
 
   const resource = createResource(async () => pickArray(await getReviewQueue()).map(normalizeReview));
 
@@ -95,7 +95,7 @@ License terms: https://www.mozilla.org/MPL/2.0/
   {:else if (resource.data ?? []).length === 0}
     <EmptyState
       title="待审核队列为空"
-      description="后端 /api/review 未返回待处理条目，可能是没有新提交，也可能是后端尚未实现该接口。"
+      description="当前没有等待人工审核的方案。运行中或暂停的任务可在 Agent 任务中查看。"
     />
   {:else}
     <ul class="queue">

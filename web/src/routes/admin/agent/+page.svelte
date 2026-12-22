@@ -6,12 +6,12 @@ License terms: https://www.mozilla.org/MPL/2.0/
 <script lang="ts">
   import { goto } from '$app/navigation';
   import { onMount } from 'svelte';
-  import { ApiError, createTask, getTasks, taskAction } from '$lib/api';
-  import { asRecord, normalizeTask, pickArray, str } from '$lib/normalize';
-  import { createResource } from '$lib/resource.svelte';
-  import EmptyState from '$components/EmptyState.svelte';
-  import Loading from '$components/Loading.svelte';
-  import StatusMessage from '$components/StatusMessage.svelte';
+  import { ApiError, createTask, getTasks, taskAction } from '#lib/api.ts';
+  import { asRecord, normalizeTask, pickArray, str } from '#lib/normalize.ts';
+  import { createResource } from '#lib/resource.svelte.ts';
+  import EmptyState from '#lib/components/EmptyState.svelte';
+  import Loading from '#lib/components/Loading.svelte';
+  import StatusMessage from '#lib/components/StatusMessage.svelte';
 
   let stateFilter = $state('');
   let appliedFilter = $state('');

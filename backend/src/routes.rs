@@ -70,6 +70,7 @@ pub fn router(state: AppState) -> Router {
 
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/catalog/stats", get(catalog_stats))
         .route("/api/games", get(games))
         .route("/api/patches", get(patches))
         .route("/api/submissions", post(submit_link))
@@ -147,6 +148,13 @@ fn fts_prefix_query(input: &str) -> String {
         .map(|term| format!("\"{}\"*", term.replace('"', "\"\"")))
         .collect::<Vec<_>>()
         .join(" AND ")
+}
+
+async fn catalog_stats(State(state): State<AppState>) -> Result<Json<Value>, Response> {
+    let row=sqlx::query("SELECT count(DISTINCT p.work_id) games,count(*) patches FROM patch_projects p WHERE p.status IN ('approved','archived') AND EXISTS(SELECT 1 FROM patch_versions v WHERE v.project_id=p.id AND v.visible=1)").fetch_one(&state.db).await.map_err(|_|api_error(StatusCode::INTERNAL_SERVER_ERROR,"读取公开统计失败"))?;
+    Ok(Json(
+        json!({"games":row.get::<i64,_>("games"),"patches":row.get::<i64,_>("patches")}),
+    ))
 }
 
 async fn games(

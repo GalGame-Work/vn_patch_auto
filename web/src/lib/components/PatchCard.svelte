@@ -4,7 +4,7 @@ License terms: https://www.mozilla.org/MPL/2.0/
 -->
 
 <script lang="ts">
-  import type { PatchItem } from '$lib/types';
+  import type { PatchItem } from '#lib/types.ts';
 
   interface Props {
     patch: PatchItem;

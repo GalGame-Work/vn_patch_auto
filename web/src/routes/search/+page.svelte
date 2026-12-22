@@ -6,14 +6,14 @@ License terms: https://www.mozilla.org/MPL/2.0/
 <script lang="ts">
   import { onMount } from 'svelte';
   import { page } from '$app/state';
-  import { ApiError, getGames, getPatches, submitPatch } from '$lib/api';
-  import { normalizeGame, normalizePatch, pickArray } from '$lib/normalize';
-  import { createResource } from '$lib/resource.svelte';
-  import EmptyState from '$components/EmptyState.svelte';
-  import Loading from '$components/Loading.svelte';
-  import PatchCard from '$components/PatchCard.svelte';
-  import SearchBar from '$components/SearchBar.svelte';
-  import StatusMessage from '$components/StatusMessage.svelte';
+  import { ApiError, getGames, getPatches, submitPatch } from '#lib/api.ts';
+  import { normalizeGame, normalizePatch, pickArray } from '#lib/normalize.ts';
+  import { createResource } from '#lib/resource.svelte.ts';
+  import EmptyState from '#lib/components/EmptyState.svelte';
+  import Loading from '#lib/components/Loading.svelte';
+  import PatchCard from '#lib/components/PatchCard.svelte';
+  import SearchBar from '#lib/components/SearchBar.svelte';
+  import StatusMessage from '#lib/components/StatusMessage.svelte';
 
   // 初始关键词来自 URL 中的 ?q=，之后由本页搜索框维护。
   const initialQuery: string = page.url.searchParams.get('q') ?? '';

@@ -103,7 +103,7 @@ function pickRecord(record: Json, keys: string[]): Json | null {
 
 export function normalizeGame(raw: unknown, index: number): GameItem {
   const record = asRecord(raw);
-  const name = str(record, 'name', 'title', 'game_name', 'game', 'display_name', 'vndb_id', 'id') || `未命名游戏 #${index + 1}`;
+  const name = str(record, 'chinese_title', 'original_title', 'english_title', 'name', 'title', 'game_name', 'game', 'display_name', 'vndb_id', 'id') || `未命名游戏 #${index + 1}`;
   const aliases = stringList(record.aliases ?? record.names ?? record.tags ?? record.aka);
   const extra: string[] = [];
   const kind = str(record, 'kind', 'type', 'category');

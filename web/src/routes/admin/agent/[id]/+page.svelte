@@ -14,12 +14,12 @@ License terms: https://www.mozilla.org/MPL/2.0/
     publishPublication,
     rejectReview,
     taskAction
-  } from '$lib/api';
-  import { asRecord, num, str } from '$lib/normalize';
-  import { createResource } from '$lib/resource.svelte';
-  import type { Json, TaskDetail } from '$lib/types';
-  import Loading from '$components/Loading.svelte';
-  import StatusMessage from '$components/StatusMessage.svelte';
+  } from '#lib/api.ts';
+  import { asRecord, num, str } from '#lib/normalize.ts';
+  import { createResource } from '#lib/resource.svelte.ts';
+  import type { Json, TaskDetail } from '#lib/types.ts';
+  import Loading from '#lib/components/Loading.svelte';
+  import StatusMessage from '#lib/components/StatusMessage.svelte';
 
   const id = $derived(page.params.id ?? '');
   const resource = createResource(async () => (await getTask(id)) as TaskDetail);
@@ -196,7 +196,7 @@ License terms: https://www.mozilla.org/MPL/2.0/
         {#if !['succeeded', 'cancelled', 'rejected'].includes(str(task, 'state'))}
           <button type="button" class="btn btn-sm btn-danger" disabled={Boolean(busy)} onclick={() => runAction('cancel')}>取消</button>
         {/if}
-        {#if !['queued', 'running'].includes(str(task, 'state'))}
+        {#if ['failed', 'paused', 'cancelled', 'waiting_review', 'rejected'].includes(str(task, 'state'))}
           <button type="button" class="btn btn-sm" disabled={Boolean(busy)} onclick={() => runAction('rerun')}>重跑</button>
         {/if}
         <button type="button" class="btn btn-sm" onclick={() => resource.reload()}>刷新</button>
@@ -256,7 +256,7 @@ License terms: https://www.mozilla.org/MPL/2.0/
           <pre class="pre small">{pretty(plan)}</pre>
         {/if}
 
-        {#if str(review, 'state') === 'pending'}
+        {#if str(review, 'state') === 'pending' && str(task, 'state') === 'waiting_review'}
           <div class="review-form">
             <label>
               结构化纠正（JSON，可选）
@@ -315,12 +315,11 @@ License terms: https://www.mozilla.org/MPL/2.0/
         <p class="muted small">尚未调用工具。</p>
       {:else}
         <div class="trace">
-          {#each detail.tool_calls as call, index (index)}
-            {@const record = asRecord(call)}
+          {#each detail.tool_calls.map(asRecord) as record, index (index)}
             <details class="trace-item">
               <summary>
                 <span class="mono">{str(record, 'tool_name')}</span>
-                <span class:badge-bad={str(record, 'status') === 'error'} class="badge">
+                <span class={['badge', { 'badge-bad': str(record, 'status') === 'error' }]}>
                   {str(record, 'status')}
                 </span>
                 <span class="muted small">{num(record, 'duration_ms') ?? 0} ms</span>
@@ -344,8 +343,7 @@ License terms: https://www.mozilla.org/MPL/2.0/
         <span class="hint">{detail.events.length} 条</span>
       </div>
       <div class="trace">
-        {#each detail.events as event, index (index)}
-          {@const record = asRecord(event)}
+        {#each detail.events.map(asRecord) as record, index (index)}
           <details class="trace-item">
             <summary>
               <span class="mono">{str(record, 'kind')}</span>

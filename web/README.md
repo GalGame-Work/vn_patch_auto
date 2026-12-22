@@ -1,6 +1,6 @@
 # VN Patch Web 前端
 
-SvelteKit + TypeScript 前端，包含公开搜索与投稿页面、管理概览、审核、来源管理、游戏/补丁检索和 Telegram Desktop 历史导入。生产构建由 `adapter-node` 输出 Node.js 服务，容器默认监听 `3000`。
+SvelteKit 3 + TypeScript 前端。使用 Node.js 22.17+ 和 npm。生产构建由 `adapter-node` 输出 Node.js 服务，容器默认监听 `3000`。SvelteKit 插件配置在 `vite.config.ts`，`#lib/*` 在 `package.json` 定义。
 
 ## 路由
 
@@ -12,8 +12,11 @@ SvelteKit + TypeScript 前端，包含公开搜索与投稿页面、管理概览
 | `/admin/sources` | 查看并新增数据源 |
 | `/admin/review` | 审核采集和投稿条目 |
 | `/admin/games` | 检索游戏 |
-| `/admin/patches` | 检索补丁并发布或更新 Telegram 帖文 |
-| `/admin/import` | 导入 Telegram Desktop JSON 历史 |
+| `/admin/patches` | 检索已审核补丁项目 |
+| `/admin/agent` | 任务创建、轨迹、运行控制、审核与预览 |
+| `/admin/publications` | 预览、二次确认发送和发布记录 |
+| `/admin/history` | 清单文件或目录预览、批次、检索、同名和疑似重复、异常导出 |
+| `/admin/import` | 导入 Telegram Desktop JSON 历史，核对候选并确认、修正或解除关联 |
 
 管理 API 使用 Bearer `ADMIN_TOKEN`。令牌只存于当前标签页的 `sessionStorage`，关闭标签页后失效。公开搜索和投稿不需要管理员令牌。
 

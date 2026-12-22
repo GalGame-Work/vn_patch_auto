@@ -6,13 +6,13 @@ License terms: https://www.mozilla.org/MPL/2.0/
 <script lang="ts">
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
-  import { getStats } from '$lib/api';
-  import { normalizeStats } from '$lib/normalize';
-  import { createResource } from '$lib/resource.svelte';
-  import StatCard from '$components/StatCard.svelte';
-  import StatusMessage from '$components/StatusMessage.svelte';
+  import { apiRequest } from '#lib/api.ts';
+  import { normalizeStats } from '#lib/normalize.ts';
+  import { createResource } from '#lib/resource.svelte.ts';
+  import StatCard from '#lib/components/StatCard.svelte';
+  import StatusMessage from '#lib/components/StatusMessage.svelte';
 
-  const resource = createResource(async () => normalizeStats(await getStats()));
+  const resource = createResource(async () => normalizeStats(await apiRequest('/api/catalog/stats')));
 
   onMount(() => {
     resource.reload();
@@ -46,7 +46,7 @@ License terms: https://www.mozilla.org/MPL/2.0/
   <section class="stack-sm">
     <div class="section-head">
       <h2>收录概况</h2>
-      <span class="hint">数据来自 /api/stats，后端未提供时显示「—」。</span>
+      <span class="hint">仅统计公开可检索的作品和补丁项目</span>
     </div>
     {#if resource.error}
       <StatusMessage tone="error" message={resource.error} retry={() => resource.reload()} />
@@ -56,8 +56,6 @@ License terms: https://www.mozilla.org/MPL/2.0/
       <div class="stats-grid">
         <StatCard label="游戏" value={resource.data?.games ?? null} />
         <StatCard label="补丁" value={resource.data?.patches ?? null} />
-        <StatCard label="待审核" value={resource.data?.pending ?? null} />
-        <StatCard label="数据源" value={resource.data?.sources ?? null} />
       </div>
     {/if}
   </section>
