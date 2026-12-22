@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 //! 候选按当前索引计算，允许先导入任一来源。只有人工事件使关联生效。
 use crate::{
-    archive_index::{bad, db_error, parser::Fields, Error},
+    archive_index::{
+        bad, db_error,
+        parser::{self, Fields},
+        Error,
+    },
     state::AppState,
-    vndb::normalize,
 };
 use axum::{
     extract::{Query, State},
@@ -18,6 +21,45 @@ use std::{
     collections::{HashMap, HashSet},
     sync::LazyLock,
 };
+use unicode_normalization::UnicodeNormalization;
+
+fn normalize(s: &str) -> String {
+    s.nfkc()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+struct Attachment {
+    title: String,
+    volume: Option<u32>,
+}
+
+impl Attachment {
+    fn parse(name: &str) -> Option<Self> {
+        static SUFFIX: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)(?:[._]part([0-9]+))?\.(?:rar|zip|7z)$").unwrap());
+        let suffix = SUFFIX.captures(name)?;
+        let stem = &name[..suffix.get(0)?.start()];
+        let title = stem
+            .strip_prefix('【')
+            .and_then(|s| s.split_once('】'))
+            .map_or(stem, |p| p.1);
+        Some(Self {
+            title: normalize(title),
+            volume: suffix.get(1).and_then(|v| v.as_str().parse().ok()),
+        })
+    }
+
+    fn supports(&self, title: &str) -> bool {
+        !title.is_empty()
+            && !self.title.is_empty()
+            && (title == self.title
+                || (title.chars().count() >= 5
+                    && self.title.chars().count() >= 5
+                    && (title.contains(&self.title) || self.title.contains(title))))
+    }
+}
 
 #[derive(Deserialize, Default)]
 pub struct Page {
@@ -29,9 +71,49 @@ pub struct Page {
 struct Record {
     id: i64,
     name: String,
+    stem: String,
+    title: String,
+    volume: Option<u32>,
     source: String,
     line: i64,
     fields: Fields,
+}
+
+struct Caption<'a> {
+    line: &'a str,
+    title: String,
+    fields: Fields,
+}
+
+impl Caption<'_> {
+    fn conflicts_with(&self, f: &Fields, title_matches: bool) -> bool {
+        let c = &self.fields;
+        !title_matches
+            || c.vndb_ids != f.vndb_ids
+            || c.groups != f.groups
+            || c.versions != f.versions
+            || c.platforms != f.platforms
+            || c.languages != f.languages
+            || c.released != f.released
+            || c.dates != f.dates
+            || c.editions != f.editions
+            || c.extra != f.extra
+    }
+}
+
+struct Post<'a> {
+    text: &'a str,
+    links: &'a [String],
+    day: Option<String>,
+    attachment_name: Option<&'a str>,
+    attachment: Option<Attachment>,
+    captions: Vec<Caption<'a>>,
+    notice: bool,
+    filenames: HashSet<&'a str>,
+    ids: HashSet<String>,
+    plain: String,
+    lower: String,
+    versions: HashSet<String>,
 }
 #[derive(Default)]
 struct Catalog {
@@ -43,22 +125,28 @@ struct Catalog {
 impl Catalog {
     async fn read(db: &mut SqliteConnection) -> Result<Self, Error> {
         let mut catalog = Catalog::default();
-        let rows=sqlx::query("SELECT e.id,e.file_name,e.fields_json,l.source,e.line_no FROM history_entries e JOIN history_lists l ON l.id=e.list_id WHERE e.format IN ('rar','zip','7z') ORDER BY e.id").fetch_all(&mut *db).await.map_err(db_error)?;
+        let rows=sqlx::query("SELECT e.id,e.file_name,e.fields_json,l.source,e.line_no,e.volume_no,COALESCE(e.volume_set,e.file_name) base FROM history_entries e JOIN history_lists l ON l.id=e.list_id WHERE e.format IN ('rar','zip','7z') ORDER BY e.id").fetch_all(&mut *db).await.map_err(db_error)?;
         for row in rows {
             let fields: Fields =
                 serde_json::from_str(row.get("fields_json")).map_err(|_| bad("清单字段无效"))?;
-            if fields.vndb_ids.len() == 1 {
-                if let Some(title) = &fields.title {
-                    catalog
-                        .aliases
-                        .entry(fields.vndb_ids[0].clone())
-                        .or_default()
-                        .insert(normalize(title));
-                }
+            let title = fields.title.as_deref().map(normalize).unwrap_or_default();
+            if fields.vndb_ids.len() == 1 && !title.is_empty() {
+                catalog
+                    .aliases
+                    .entry(fields.vndb_ids[0].clone())
+                    .or_default()
+                    .insert(title.clone());
             }
             catalog.records.push(Record {
                 id: row.get("id"),
                 name: row.get("file_name"),
+                title,
+                stem: row
+                    .get::<&str, _>("base")
+                    .rsplit_once('.')
+                    .map_or("", |p| p.0)
+                    .to_owned(),
+                volume: row.get("volume_no"),
                 fields,
                 source: row.get("source"),
                 line: row.get("line_no"),
@@ -85,7 +173,36 @@ impl Catalog {
         Ok(catalog)
     }
 
-    fn match_message(&self, text: &str, date: Option<&str>, links: &[String]) -> Value {
+    fn match_message(
+        &self,
+        text: &str,
+        date: Option<&str>,
+        links: &[String],
+        attachment_name: Option<&str>,
+    ) -> Value {
+        let post = Post::read(text, date, links, attachment_name);
+        let mut matches = self
+            .records
+            .iter()
+            .filter_map(|record| post.score(record, self))
+            .collect::<Vec<_>>();
+        matches.sort_by_key(|m| std::cmp::Reverse(m.0));
+        let status = match matches.first() {
+            None => "unmatched",
+            Some((score, true, _)) if matches.get(1).is_none_or(|m| score - m.0 >= 2) => "clear",
+            _ => "candidate",
+        };
+        json!({"status":status,"total":matches.len(),"candidates":matches.into_iter().take(20).map(|m|m.2).collect::<Vec<_>>()})
+    }
+}
+
+impl<'a> Post<'a> {
+    fn read(
+        text: &'a str,
+        date: Option<&str>,
+        links: &'a [String],
+        attachment_name: Option<&'a str>,
+    ) -> Self {
         // 裸 V1 和 V1.2 常为补丁版本。只有标准 VNDB 链接、标注或完整 [v编号] 字段可作为 ID。
         static ID: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"(?i)(?:https?://(?:www\.)?vndb\.org/|\bvndb\s*[:：]?\s*)(v[0-9]+)\b|[\[［](v[0-9]+(?:\s*[&＆,，、+]\s*v[0-9]+)*)[\]］]").unwrap()
@@ -93,6 +210,30 @@ impl Catalog {
         static VER: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"(?i)(?:版本\s*[:：]?\s*v?|\bV)([0-9]+(?:\.[0-9]+)*[a-z]?)\b").unwrap()
         });
+        let attachment = attachment_name.and_then(Attachment::parse);
+        let captions = text
+            .lines()
+            .map(str::trim)
+            .filter_map(|line| {
+                let fields = parser::caption(line)?;
+                Some(Caption {
+                    line,
+                    title: normalize(fields.title.as_deref()?),
+                    fields,
+                })
+            })
+            .collect::<Vec<_>>();
+        // 多行改名说明、合集或删除通知只能提供候选。标题外的引用不能覆盖正式字段。
+        let notice = captions.len() > 1
+            || ["已删除", "已撤回", "TODO"]
+                .iter()
+                .any(|s| text.trim_start().starts_with(s))
+            || attachment_name.is_some() && attachment.is_none();
+        let filenames = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.contains('.'))
+            .collect::<HashSet<_>>();
         let joined = format!("{text}\n{}", links.join("\n"));
         let mut ids = HashSet::new();
         for captures in ID.captures_iter(&joined) {
@@ -116,82 +257,181 @@ impl Catalog {
             .captures_iter(&version_text)
             .map(|c| c[1].to_lowercase())
             .collect();
-        let contains = |name: &str| name.chars().count() >= 2 && plain.contains(name);
-        let byline = lower
+        Self {
+            text,
+            links,
+            day,
+            attachment_name,
+            attachment,
+            captions,
+            notice,
+            filenames,
+            ids,
+            plain,
+            lower,
+            versions,
+        }
+    }
+
+    fn mentions(&self, name: &str) -> bool {
+        if name.chars().count() < 2 || !self.plain.contains(name) {
+            return false;
+        }
+        // 短英文名在程序路径和正文中歧义很大，单独出现时只检索标题行。
+        !name.is_ascii()
+            || name.len() > 4
+            || self.lower.lines().next().is_some_and(|line| {
+                line.split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+                    .any(|s| s.trim_end_matches('.') == name)
+            })
+    }
+
+    fn score(&self, r: &Record, catalog: &Catalog) -> Option<(i32, bool, Value)> {
+        let byline = self
+            .lower
             .trim_start()
             .strip_prefix('【')
             .and_then(|s| s.split_once('】'))
             .map(|(name, _)| name);
-        let mut matches = Vec::new();
-        for r in &self.records {
-            let f = &r.fields;
-            let id = f.vndb_ids.iter().any(|v| ids.contains(v));
-            let title = f.title.as_ref().is_some_and(|s| contains(&normalize(s)));
-            let alias = !title
-                && f.vndb_ids
-                    .iter()
-                    .filter_map(|v| self.aliases.get(v))
-                    .flatten()
-                    .any(|s| contains(s));
-            let source = f
-                .vndb_ids
+        let attachment = self.attachment.as_ref();
+        let volume = attachment.and_then(|a| a.volume);
+        let f = &r.fields;
+        let caption = self.captions.iter().find(|c| c.line == r.stem).or_else(|| {
+            self.captions
                 .iter()
-                .filter_map(|v| self.urls.get(v))
-                .any(|urls| links.iter().any(|u| urls.contains(u)));
-            let filename = text.contains(&r.name);
-            if !id && !title && !alias && !source && !filename {
-                continue;
-            }
-            let group = f
-                .groups
-                .iter()
-                .any(|g| byline.unwrap_or(&lower).contains(&g.to_lowercase()));
-            let version = f
-                .versions
-                .iter()
-                .any(|v| versions.contains(&v.trim_start_matches(['v', 'V']).to_lowercase()));
-            let platform = f
-                .platforms
-                .iter()
-                .any(|p| lower.contains(&p.to_lowercase()));
-            let published = day.as_ref().is_some_and(|d| f.dates.contains(d));
-            let conflict = (!ids.is_empty() && !id)
-                || (!f.versions.is_empty() && !versions.is_empty() && !version)
-                || (byline.is_some() && !f.groups.is_empty() && !group);
-            let signals = [
-                (id, 6, "VNDB ID"),
-                (title, 4, "作品标题"),
-                (alias, 3, "作品别名"),
-                (source, 5, "已审作品来源链接"),
-                (filename, 10, "完整文件名"),
-                (group, 3, "汉化组"),
-                (version, 2, "版本"),
-                (platform, 1, "平台"),
-                (published, 2, "消息日期与汉化日"),
-                (conflict, -6, "ID、署名或版本冲突"),
-            ];
-            let reasons = signals
-                .iter()
-                .filter(|s| s.0)
-                .map(|s| s.2)
-                .collect::<Vec<_>>();
-            let score = signals.iter().filter(|s| s.0).map(|s| s.1).sum::<i32>();
-            let strong = !conflict
-                && (filename
-                    || ((id || source) && group && (version || title || alias || published)));
-            matches.push((score,strong,json!({"entry_id":r.id,"file_name":r.name,"source":r.source,"line_no":r.line,"score":score,"reasons":reasons})));
-        }
-        matches.sort_by_key(|m| std::cmp::Reverse(m.0));
-        let status = match matches.first() {
-            None => "unmatched",
-            Some((score, true, _)) if matches.get(1).is_none_or(|m| score - m.0 >= 2) => "clear",
-            _ => "candidate",
+                .find(|c| c.fields.vndb_ids.iter().any(|id| f.vndb_ids.contains(id)))
+        });
+        let id = if self.captions.is_empty() {
+            f.vndb_ids.iter().any(|v| self.ids.contains(v))
+        } else {
+            caption.is_some()
         };
-        json!({"status":status,"total":matches.len(),"candidates":matches.into_iter().take(20).map(|m|m.2).collect::<Vec<_>>()})
+        let filename =
+            self.attachment_name == Some(&r.name) || self.filenames.contains(r.name.as_str());
+        if !self.captions.is_empty() && !id && !filename {
+            return None;
+        }
+        let quoted = !filename && self.captions.is_empty() && self.text.contains(&r.name);
+        let structured = caption.map(|c| &c.fields);
+        let exact = caption.is_some_and(|c| c.line == r.stem);
+        let first = exact && self.captions[0].line == r.stem;
+        let title = caption.map_or_else(
+            || self.mentions(&r.title),
+            |c| !c.title.is_empty() && c.title == r.title,
+        );
+        let attached_title = attachment.is_some_and(|a| a.supports(&r.title));
+        let volume_match = volume.is_some() && volume == r.volume;
+        let alias = !title
+            && f.vndb_ids
+                .iter()
+                .filter_map(|v| catalog.aliases.get(v))
+                .flatten()
+                .any(|s| {
+                    caption.map_or_else(
+                        || self.mentions(s),
+                        |c| !c.title.is_empty() && s == &c.title,
+                    )
+                });
+        let source = f
+            .vndb_ids
+            .iter()
+            .filter_map(|v| catalog.urls.get(v))
+            .any(|urls| self.links.iter().any(|u| urls.contains(u)));
+        let attachment_only =
+            attached_title && attachment.is_some_and(|a| a.title == r.title || volume_match);
+        if !id
+            && !source
+            && !filename
+            && !quoted
+            && (!self.ids.is_empty() || (!title && !alias && !attachment_only))
+        {
+            return None;
+        }
+        let group = structured.map_or_else(
+            || {
+                f.groups
+                    .iter()
+                    .any(|g| byline.unwrap_or(&self.lower).contains(&g.to_lowercase()))
+            },
+            |c| !c.groups.is_empty() && c.groups == f.groups,
+        );
+        let version = structured.map_or_else(
+            || {
+                f.versions.iter().any(|v| {
+                    self.versions
+                        .contains(&v.trim_start_matches(['v', 'V']).to_lowercase())
+                })
+            },
+            |c| !c.versions.is_empty() && c.versions == f.versions,
+        );
+        let platform = structured.map_or_else(
+            || {
+                f.platforms
+                    .iter()
+                    .any(|p| self.lower.contains(&p.to_lowercase()))
+            },
+            |c| !c.platforms.is_empty() && c.platforms == f.platforms,
+        );
+        let published = self.day.as_ref().is_some_and(|d| f.dates.contains(d));
+        let release = structured.is_some_and(|c| c.released.is_some() && c.released == f.released);
+        let translated = structured.is_some_and(|c| !c.dates.is_empty() && c.dates == f.dates);
+        let language =
+            structured.is_some_and(|c| !c.languages.is_empty() && c.languages == f.languages);
+        let metadata_conflict = (!self.ids.is_empty() && !id)
+            || caption.map_or_else(
+                || {
+                    (!f.versions.is_empty() && !self.versions.is_empty() && !version)
+                        || (byline.is_some() && !f.groups.is_empty() && !group)
+                },
+                |c| c.conflicts_with(f, title),
+            );
+        let attachment_conflict =
+            !filename && attachment.is_some() && (!attached_title || volume != r.volume);
+        let signals = [
+            (id, 6, "VNDB ID"),
+            (title, 4, "作品标题"),
+            (alias, 3, "作品别名"),
+            (source, 5, "已审作品来源链接"),
+            (filename, 10, "完整文件名"),
+            (quoted, 0, "正文引用文件名，需核对上下文"),
+            (group, 3, "汉化组"),
+            (version, 2, "版本"),
+            (platform, 1, "平台"),
+            (published, 2, "消息日期与汉化日"),
+            (first, 12, "首条归档标题与清单去卷号、扩展名后完全一致"),
+            (exact && !first, 6, "另一个归档标题完全一致"),
+            (release, 2, "发售日"),
+            (translated, 3, "标题标注汉化日"),
+            (language, 1, "语言"),
+            (attached_title, 2, "附件标题"),
+            (volume_match, 4, "附件卷号"),
+            (metadata_conflict, -6, "作品或补丁字段冲突"),
+            (attachment_conflict, -4, "附件标题或卷号待核对"),
+            (self.notice, 0, "多条归档标题或通知，需人工判断"),
+        ];
+        let reasons = signals
+            .iter()
+            .filter(|s| s.0)
+            .map(|s| s.2)
+            .collect::<Vec<_>>();
+        let score = signals.iter().filter(|s| s.0).map(|s| s.1).sum::<i32>();
+        let strong = !metadata_conflict
+            && !attachment_conflict
+            && !self.notice
+            && !quoted
+            && ((filename && !f.vndb_ids.is_empty())
+                || ((id || source) && group && (version || title || alias || published)));
+        Some((
+            score,
+            strong,
+            json!({"entry_id":r.id,"file_name":r.name,"source":r.source,"line_no":r.line,"score":score,"reasons":reasons}),
+        ))
     }
 }
 
 const MESSAGES:&str="SELECT h.id,h.evidence_id,h.original_date,h.links_json,r.content,r.url,e.external_id,
+    CASE WHEN json_type(h.raw_json,'$.file_name')='text' THEN json_extract(h.raw_json,'$.file_name') END attachment_name,
+    CASE WHEN json_type(h.raw_json,'$.reply_to_message_id')='integer' THEN json_extract(h.raw_json,'$.reply_to_message_id') END reply_to,
     d.id event_id,d.entry_id,d.reason,f.file_name FROM telegram_history h JOIN evidence e ON e.id=h.evidence_id
     JOIN evidence_revisions r ON r.evidence_id=h.evidence_id AND r.revision=h.revision
     LEFT JOIN history_link_events d ON d.id=(SELECT max(id) FROM history_link_events WHERE message_id=h.id)
@@ -203,9 +443,11 @@ fn describe(catalog: &Catalog, row: &sqlx::sqlite::SqliteRow) -> Result<Value, E
         serde_json::from_str(row.get("links_json")).map_err(|_| bad("链接字段无效"))?;
     let date = row.get::<Option<&str>, _>("original_date");
     let text = row.get::<&str, _>("content");
-    let analysis = catalog.match_message(text, date, &links);
+    let attachment = row.get::<Option<&str>, _>("attachment_name");
+    let analysis = catalog.match_message(text, date, &links, attachment);
     Ok(
         json!({"id":row.get::<i64,_>("id"),"evidence_id":row.get::<&str,_>("evidence_id"),"external_id":row.get::<&str,_>("external_id"),"url":row.get::<Option<&str>,_>("url"),"text":text,"date":date,"links":links,"analysis":analysis,
+        "attachment_name":attachment,"reply_to_message_id":row.get::<Option<i64>,_>("reply_to"),
         "event_id":row.get::<Option<i64>,_>("event_id").unwrap_or(0),"entry_id":row.get::<Option<i64>,_>("entry_id"),"file_name":row.get::<Option<&str>,_>("file_name"),"reason":row.get::<Option<&str>,_>("reason")}),
     )
 }
@@ -215,7 +457,7 @@ pub async fn list(
     Query(page): Query<Page>,
 ) -> Result<Json<Value>, Error> {
     let mut tx = state.db.begin().await.map_err(db_error)?;
-    let sql=format!("SELECT *,count(*) OVER () total FROM ({MESSAGES}) WHERE instr(lower(content),lower(?1)) OR instr(url,?1) ORDER BY id DESC LIMIT ?2 OFFSET ?3");
+    let sql=format!("SELECT *,count(*) OVER () total FROM ({MESSAGES}) WHERE instr(lower(content),lower(?1)) OR instr(url,?1) OR instr(lower(attachment_name),lower(?1)) ORDER BY id DESC LIMIT ?2 OFFSET ?3");
     let rows = sqlx::query(&sql)
         .bind(page.q.unwrap_or_default())
         .bind(page.limit.unwrap_or(10).clamp(1, 30))
@@ -294,6 +536,125 @@ mod tests {
     use super::*;
     use crate::{archive_index, history::import_telegram_export, state::test_support};
 
+    async fn index(state: &AppState, names: &[String]) -> Catalog {
+        let input = serde_json::from_value(json!({"dry_run":false,"lists":[{
+            "source":"Filelist.txt", "batch":"频道回归", "content":names.join("\n")
+        }]}))
+        .unwrap();
+        let _ = archive_index::import(State(state.clone()), Json(input))
+            .await
+            .unwrap();
+        Catalog::read(&mut state.db.acquire().await.unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn channel_titles_separate_editions_credits_and_change_notices() {
+        let env = test_support::env(None).await;
+        // @vn_patch #39、#2702、#2667。正文引用的旧版署名不能填补 NO DATA。
+        let original = "[Key][20100625]Rewrite[v751][Windows][A.T.Field汉化组&V2][20120420][CHS]";
+        let plus = "[Key][20160729]Rewrite+[v751][Windows][A.T.Field汉化组&V2][20170709][CHS]";
+        let remaster = "[0verflow（オーバーフロー）][20251219]School Days REMASTERED[v14][Windows][NO DATA][20260517][CHS]";
+        let hq = "[0verflow（オーバーフロー）][20050428]SchoolDays HQ[v14][Windows][School Days汉化组×个人汉化][20110623][CHT]";
+        let old = "[Key][20120727]Rewrite Harvest festa！[v8020][Windows][A.T.Field汉化组][20130305][CHS]";
+        let new = old.replace("汉化组]", "汉化组&V2]");
+        let catalog = index(
+            &env.state,
+            &[plus, original, hq, remaster, old, &new].map(|s| format!("{s}.rar")),
+        )
+        .await;
+        let result =
+            catalog.match_message(original, None, &[], Some("【A·T·Field汉化组】Rewrite.rar"));
+        assert_eq!(result["status"], "clear");
+        assert_eq!(result["candidates"][0]["line_no"], 2);
+        let post = format!("{remaster}\n\nhttps://2dfan.com/downloads/43438\n\n汉化文本来自HQ版本官中使用的School Days汉化组×个人汉化补丁，修复部分bug");
+        let result = catalog.match_message(&post, None, &[], Some("School Days REMASTERED.rar"));
+        assert_eq!(result["status"], "candidate");
+        assert_eq!(result["candidates"][0]["line_no"], 4);
+        assert!(!result["candidates"][0]["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("汉化组")));
+        let update = format!("{old}\n->\n{new}\n\n更新V2补丁");
+        let result = catalog.match_message(&update, None, &[], None);
+        assert_eq!(result["status"], "candidate");
+        assert_eq!(result["total"], 2);
+        assert_eq!(result["candidates"][0]["line_no"], 5);
+        assert_eq!(
+            catalog.match_message(&format!("示例：'{original}.rar'"), None, &[], None)["status"],
+            "candidate"
+        );
+    }
+
+    #[tokio::test]
+    async fn attachments_preserve_part_numbers_and_conflicts_without_inventing_text() {
+        let env = test_support::env(None).await;
+        let name = "[MAGES.×Nitroplus（ニトロプラス）][20160428]CHAOS;CHILD[v14018][Windows][科学社&V2.50][20170128][CHS]";
+        let other =
+            "[hibiki works][20140301]PRETTY×CATION[v14005][Windows][心愿屋汉化组][20210119][CHS]";
+        let catalog = index(
+            &env.state,
+            &[
+                format!("{name}.part1.rar"),
+                format!("{name}.part2.rar"),
+                format!("{name}.part3.rar"),
+                format!("{other}.part2.rar"),
+                "增量.rar".into(),
+            ],
+        )
+        .await;
+        let file = "【科学社】CHAOS;CHILD.part3.rar";
+        let export = json!({"messages":[{"id":402,"text":"","file_name":file},
+            {"id":403,"text":name,"file_name":"【科学社】CHAOS;CHILD.part1.rar"},
+            {"id":1739,"text":"已更新1.10版本","reply_to_message_id":1593}]});
+        import_telegram_export(&env.state, "@vn_patch", &export)
+            .await
+            .unwrap();
+        let Json(page) = list(
+            State(env.state.clone()),
+            Query(Page {
+                q: Some(file.into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page["total"], 1);
+        let message = &page["items"][0];
+        assert_eq!(message["external_id"], "402");
+        assert_eq!(message["text"], "");
+        assert_eq!(message["attachment_name"], file);
+        assert_eq!(message["analysis"]["status"], "candidate");
+        assert_eq!(message["analysis"]["candidates"][0]["line_no"], 3);
+        let search = crate::tools::evidence::telegram_search(
+            &env.state,
+            &json!({"query":"CHILD.part3","channel":"@vn_patch"}),
+        )
+        .await;
+        assert!(search.ok);
+        assert_eq!(search.data["items"][0]["attachment_name"], file);
+        assert_eq!(search.data["items"][0]["url"], "https://t.me/vn_patch/402");
+        let conflict = catalog.match_message(
+            other,
+            None,
+            &[],
+            Some("【心愿屋汉化组】PURELY×CATION.part2.rar"),
+        );
+        assert_eq!(conflict["status"], "candidate");
+        assert!(conflict["candidates"][0]["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("附件标题或卷号待核对")));
+        let mention = catalog.match_message(
+            "注：本次错误打包了一个“增量.rar”的文件，直接删除即可",
+            None,
+            &[],
+            Some("VN合集归档增量5.torrent"),
+        );
+        assert_eq!(mention["status"], "candidate");
+    }
+
     #[test]
     fn work_numbers_do_not_imply_versions_or_override_the_byline() {
         let name = "[社][20000101]月之歌[v100][Windows][甲组&V1.2][20210101][CHS].rar";
@@ -301,6 +662,9 @@ mod tests {
             records: vec![Record {
                 id: 1,
                 name: name.into(),
+                stem: name.trim_end_matches(".rar").into(),
+                title: "月之歌".into(),
+                volume: None,
                 source: "测试".into(),
                 line: 1,
                 fields: archive_index::parser::parse(1, name).fields,
@@ -312,7 +676,7 @@ mod tests {
             "【甲组】月之歌 [v99&V100]",
             "【甲组】月之歌 VNDB: v100",
         ] {
-            let analysis = catalog.match_message(text, None, &[]);
+            let analysis = catalog.match_message(text, None, &[], None);
             assert_eq!(analysis["status"], "clear");
             assert_eq!(
                 analysis["candidates"][0]["reasons"],
@@ -324,12 +688,12 @@ mod tests {
             "【甲组】月之歌 [v100] 版本 V2.0",
         ] {
             assert_eq!(
-                catalog.match_message(text, None, &[])["status"],
+                catalog.match_message(text, None, &[], None)["status"],
                 "candidate"
             );
         }
         assert_eq!(
-            catalog.match_message("[V1.2]", None, &[])["status"],
+            catalog.match_message("[V1.2]", None, &[], None)["status"],
             "unmatched"
         );
     }

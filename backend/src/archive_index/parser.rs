@@ -222,6 +222,16 @@ fn parse_fields(stem: &str, f: &mut Fields) {
     }
 }
 
+/// 频道原文可能保留标题中的 `/`，不能像清单路径那样切掉前缀。
+pub(crate) fn caption(line: &str) -> Option<Fields> {
+    if !line.starts_with(['[', '［']) || FIELD.find_iter(line).take(5).count() < 5 {
+        return None;
+    }
+    let mut fields = Fields::default();
+    parse_fields(line, &mut fields);
+    (!fields.vndb_ids.is_empty() && fields.title.is_some()).then_some(fields)
+}
+
 pub fn parse(line_no: usize, raw: &str) -> Entry {
     let name = raw
         .trim_start_matches('\u{feff}')

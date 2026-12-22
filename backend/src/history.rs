@@ -170,8 +170,13 @@ fn exported_links(message: &Value) -> Vec<String> {
         }
     }
     if let Some(text) = message.get("text") {
-        static LINK: LazyLock<regex::Regex> =
-            LazyLock::new(|| regex::Regex::new(r#"https?://[^\s<>"，。；【】]+"#).unwrap());
+        // 只对纯文本补充链接，区分 Markdown 的 ](、地址内成对的括号和紧随括号的说明。
+        static LINK: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(
+                r#"https?://(?:[^\s<>"，。；【】（）()\[\]]|\([^\s()]*\)|\[[^\s\[\]]*\])+"#,
+            )
+            .unwrap()
+        });
         for part in text
             .as_array()
             .map_or_else(|| vec![text], |a| a.iter().collect())
@@ -180,11 +185,10 @@ fn exported_links(message: &Value) -> Vec<String> {
                 continue;
             }
             if let Some(plain) = part.as_str().or_else(|| part["text"].as_str()) {
-                candidates.extend(LINK.find_iter(plain).map(|m| {
-                    m.as_str()
-                        .trim_end_matches(['.', ',', ')', '）', ']'])
-                        .to_owned()
-                }));
+                candidates.extend(
+                    LINK.find_iter(plain)
+                        .map(|m| m.as_str().trim_end_matches(['.', ',', '?']).to_owned()),
+                );
             }
         }
     }
@@ -213,5 +217,22 @@ mod tests {
         assert!(exported_links(&message)
             .iter()
             .any(|url| url == "https://example.org/patch"));
+    }
+
+    #[test]
+    fn markdown_and_parenthetical_links_stop_before_commentary() {
+        let message = json!({"text":concat!(
+            "github主页：[https://github.com/jyxjyx1234](https://github.com/jyxjyx1234)\n",
+            "使用工具Binary-Patcher (https://github.com/100pangci/Binary-Patcher-Rs)打包生成增量补丁\n",
+            "https://example.org/path_(edition)?page=2（说明）"
+        )});
+        assert_eq!(
+            exported_links(&message),
+            [
+                "https://example.org/path_(edition)?page=2",
+                "https://github.com/100pangci/Binary-Patcher-Rs",
+                "https://github.com/jyxjyx1234"
+            ]
+        );
     }
 }
