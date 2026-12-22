@@ -2,6 +2,7 @@
 """Read only the pinned manifests and torrent, never contact trackers or peers."""
 
 import argparse
+import base64
 import collections
 import csv
 import hashlib
@@ -15,6 +16,13 @@ import unicodedata
 from pathlib import Path
 
 REF = "bfd388fd0f736bb4fcc8a0471b7d582eba7d780d"
+LIST_HASH = "4dd67053e4293ea121917aa3b52c2aad9b15cbdd5fec842bf21cde7cc43d0a1f"
+PINNED = {
+    (2, "Filelist.txt"): LIST_HASH,
+    (3, "Filelist.txt"): LIST_HASH,
+    (2, "VN合集归档增量2.torrent"): "a3976e942dffab982811c112b861f3a796d69f56568b739a8ee7a3d2d9f6e2c9",
+    (3, "VN合集归档增量3.torrent"): "e7a15342184d24d29bbf68fc1aaf353927b8d397050a5b300691d4920354d93c",
+}
 
 
 def bdecode(raw):
@@ -51,15 +59,22 @@ def bdecode(raw):
 
 
 def git(ref, n, name):
-    return subprocess.check_output(
-        ["git", "-C", ref, "cat-file", "blob", f"{REF}:VN合集归档增量{n}/{name}"],
-        env={
-            **os.environ,
-            "GIT_NO_LAZY_FETCH": "1",
-            "GIT_NO_REPLACE_OBJECTS": "1",
-            "GIT_ALLOW_PROTOCOL": "",
-        },
-    )
+    path = f"VN合集归档增量{n}/{name}"
+    if isinstance(ref, dict):
+        raw = base64.b64decode(ref[path], validate=True)
+    else:
+        raw = subprocess.check_output(
+            ["git", "-C", ref, "cat-file", "blob", f"{REF}:{path}"],
+            env={
+                **os.environ,
+                "GIT_NO_LAZY_FETCH": "1",
+                "GIT_NO_REPLACE_OBJECTS": "1",
+                "GIT_ALLOW_PROTOCOL": "",
+            },
+        )
+    if hashlib.sha256(raw).hexdigest() != PINNED[n, name]:
+        raise ValueError("metadata differs from pinned snapshot")
+    return raw
 
 
 def metadata(ref, n):
@@ -238,9 +253,71 @@ def analyze(args):
     return report
 
 
+def make_kit(args):
+    """Bundle just the four pinned blobs, local executable, review fields and instructions."""
+    import shutil
+    import tarfile
+
+    project = Path(__file__).resolve().parents[1]
+    snapshot = {
+        f"VN合集归档增量{n}/{name}": base64.b64encode(git(args.ref, n, name)).decode("ascii")
+        for n, name in PINNED
+    }
+    with tempfile.TemporaryDirectory(dir=args.dest) as tmp:
+        root = Path(tmp)
+        for folder in ("target/release", "scripts", "docs"):
+            (root / folder).mkdir(parents=True)
+        for name in (
+            "LICENSE",
+            "scripts/increment3.py",
+            "scripts/verify_phase2.py",
+            "docs/INCREMENT3.md",
+            "docs/ARCHIVE_ANALYSIS.md",
+            "docs/DEPLOYMENT.md",
+            "docs/SECURITY_SCANNING.md",
+            "docs/API.md",
+        ):
+            shutil.copyfile(project / name, root / name)
+        shutil.copyfile(args.binary, root / "target/release/vn-patch-auto")
+        (root / "target/release/vn-patch-auto").chmod(0o700)
+        (root / "snapshot.json").write_text(json.dumps(snapshot), encoding="utf8")
+        review = Path("docs/TELEGRAM_REVIEW.tsv")
+        with (
+            (project / review).open(encoding="utf8", newline="") as src,
+            (root / review).open("w", encoding="utf8", newline="") as out,
+        ):
+            fields = ["原帖", "状态", "附件名", "正文首行"]
+            writer = csv.DictWriter(out, delimiter="\t", fieldnames=fields, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(csv.DictReader(src, delimiter="\t"))
+        sums = [
+            f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(root)}\n"
+            for p in sorted(root.rglob("*"))
+            if p.is_file()
+        ]
+        (root / "SHA256SUMS").write_text("".join(sums), encoding="utf8")
+
+        def anonymize(info):
+            info.uid = info.gid = 0
+            info.uname = info.gname = ""
+            return info
+
+        with tarfile.open(args.dest / "increment3-offline.tar.gz", "x:gz") as archive:
+            archive.add(root, arcname="increment3-offline", filter=anonymize)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--ref", required=True, type=Path)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--ref", type=Path)
+    source.add_argument(
+        "--snapshot", type=Path, help="use the four digest-pinned metadata blobs offline"
+    )
+    parser.add_argument(
+        "--make-kit",
+        action="store_true",
+        help="include a portable verification kit with the metadata report",
+    )
     parser.add_argument(
         "--local-source", type=Path, help="opt in to full local verification, never use a network mount"
     )
@@ -248,6 +325,16 @@ if __name__ == "__main__":
     parser.add_argument("--binary", default="target/release/vn-patch-auto")
     parser.add_argument("--dest", required=True, type=Path)
     args = parser.parse_args()
+    if args.make_kit and (args.local_source or args.snapshot):
+        parser.error("kit generation only accepts the pinned repository and no samples")
+    if args.snapshot:
+        if args.snapshot.stat().st_size > 150000:
+            parser.error("snapshot too large")
+        args.ref = json.loads(args.snapshot.read_text(encoding="utf8"))
+        if not isinstance(args.ref, dict):
+            parser.error("invalid snapshot")
+        for n, name in PINNED:
+            git(args.ref, n, name)
     if bool(args.local_source) != bool(args.credential_file):
         parser.error("full verification needs local volumes and an explicit credential file")
     os.umask(0o077)
@@ -259,6 +346,8 @@ if __name__ == "__main__":
     args.dest = args.dest.resolve()
     args.dest.mkdir(mode=0o700, parents=True, exist_ok=False)
     result = analyze(args) if args.local_source else compare(args.ref)
+    if args.make_kit:
+        make_kit(args)
     (args.dest / "difference.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf8"
     )

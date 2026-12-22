@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MPL-2.0
+import base64
 import tempfile
 from hashlib import sha1, sha256
 from pathlib import Path
@@ -8,6 +9,11 @@ import increment3
 
 
 class IncrementTests(TestCase):
+    def test_snapshot_rejects_changes_before_analysis(self):
+        blobs = {"VN合集归档增量3/Filelist.txt": base64.b64encode(b"wrong").decode()}
+        with self.assertRaisesRegex(ValueError, "pinned snapshot"):
+            increment3.git(blobs, 3, "Filelist.txt")
+
     def test_version_marker_is_not_a_work(self):
         self.assertEqual(increment3.work_ids("[v13&v7][组&V1.0][v2.0]"), {"v7", "v13"})
         self.assertEqual(increment3.stem("Ａ／Ｂ.part02.RAR"), increment3.stem("A/B"))
