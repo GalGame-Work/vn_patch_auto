@@ -7,10 +7,10 @@ COPY Cargo.toml Cargo.lock ./
 COPY backend/Cargo.toml ./backend/Cargo.toml
 COPY backend/migrations ./backend/migrations
 RUN mkdir -p backend/src && printf 'fn main() {}\n' > backend/src/main.rs
-RUN cargo build --release --package vn-patch-auto
+RUN cargo build --locked --release --package vn-patch-auto
 RUN rm -f target/release/deps/vn_patch_auto-*
 COPY backend ./backend
-RUN touch backend/src/main.rs && cargo build --release --package vn-patch-auto
+RUN touch backend/src/main.rs && cargo build --locked --release --package vn-patch-auto
 
 # OpenCode 直接打进镜像；默认 x86_64，构建 ARM64 时覆盖三个 ARG。
 # 版本与 SHA-256 固定，下载后先校验再解包。
@@ -30,7 +30,7 @@ RUN apt-get update \
 
 FROM debian:bookworm-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl jq libstdc++6 \
+    && apt-get install -y --no-install-recommends ca-certificates curl jq libstdc++6 liblzma5 libbz2-1.0 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home app \
     && mkdir -p /data/sandbox /data/opencode \
@@ -38,6 +38,7 @@ RUN apt-get update \
 COPY --from=builder /app/target/release/vn-patch-auto /usr/local/bin/vn-patch-auto
 COPY --from=opencode /usr/local/bin/opencode /usr/local/bin/opencode
 COPY skills /app/skills
+COPY docs/ARCHIVE_ANALYSIS.md /usr/share/doc/vn-patch-auto/ARCHIVE_ANALYSIS.md
 COPY deploy/entrypoint.sh /usr/local/bin/vn-patch-entrypoint
 RUN chmod 0755 /usr/local/bin/vn-patch-entrypoint
 WORKDIR /app

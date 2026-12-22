@@ -31,6 +31,7 @@ services:
       AGENT_AUTO_PUBLISH: ${AGENT_AUTO_PUBLISH:-false}
       AGENT_SANDBOX_DIR: /data/sandbox
       AGENT_SKILLS_DIR: /app/skills
+      VT_TTL_SECONDS: ${VT_TTL_SECONDS:-604800}
       OPENCODE_SERVER_URL: ${OPENCODE_SERVER_URL:-http://127.0.0.1:4096}
       OPENCODE_PORT: ${OPENCODE_PORT:-4096}
       OPENCODE_AUTOSTART: ${OPENCODE_AUTOSTART:-true}
@@ -39,6 +40,9 @@ services:
       OPENCODE_MODEL: ${OPENCODE_MODEL:-}
     volumes:
       - vn_patch_data:/data
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 256
     restart: unless-stopped
 
   web:

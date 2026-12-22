@@ -12,6 +12,7 @@ License terms: https://www.mozilla.org/MPL/2.0/
   const links = [
     { href: '/admin', label: '总览', exact: true },
     { href: '/admin/agent', label: 'Agent 任务', exact: false },
+    { href: '/admin/artifacts', label: '文件隔离区', exact: false },
     { href: '/admin/review', label: '待审核', exact: false },
     { href: '/admin/publications', label: '发布', exact: false },
     { href: '/admin/games', label: '作品', exact: false },

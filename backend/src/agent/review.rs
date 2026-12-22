@@ -189,24 +189,21 @@ async fn approve_inner(
     if let Some(normalized) = snapshot.get_mut("normalized") {
         merge_object(normalized, &corrections);
     }
-    let staged = snapshot["schema"] == "vn_patch_archive_plan/2";
-    if staged {
-        crate::tools::plan::materialize(state, &mut tx, snapshot)
-            .await
-            .map_err(|out| {
-                out.error
-                    .map(|err| err.message)
-                    .unwrap_or_else(|| "方案入库失败".into())
-            })?;
+    if snapshot["schema"] != "vn_patch_archive_plan/3" {
+        return Err("旧审核缺少实测证据，请重新接收分析".into());
     }
-    let work_id = snapshot_string(snapshot, "work_id")?;
+    crate::tools::plan::materialize(state, &mut tx, task_id, snapshot)
+        .await
+        .map_err(|out| {
+            out.error
+                .map(|err| err.message)
+                .unwrap_or_else(|| "方案入库失败".into())
+        })?;
+
     let project_id = snapshot_string(snapshot, "project_id")?;
     let version_id = snapshot_string(snapshot, "version_id")?;
     let archive_ids: Vec<String> =
         serde_json::from_value(snapshot["archive_ids"].clone()).map_err(|_| "归档列表无效")?;
-    if !staged {
-        apply_corrections(&mut tx, &work_id, &project_id, &version_id, &corrections).await?;
-    }
     sqlx::query("UPDATE patch_versions SET visible=1 WHERE id=?")
         .bind(&version_id)
         .execute(&mut *tx)
@@ -396,83 +393,6 @@ fn validate_corrections(corrections: &Value) -> Result<(), String> {
         if version.get("content_hash").is_some() || version.get("source_url").is_some() {
             return Err("人工纠正不能修改来源链接或内容哈希；请驳回并重跑任务".into());
         }
-    }
-    Ok(())
-}
-
-async fn apply_corrections(
-    tx: &mut Transaction<'_, Sqlite>,
-    work_id: &str,
-    project_id: &str,
-    version_id: &str,
-    corrections: &Value,
-) -> Result<(), String> {
-    if let Some(work) = corrections.get("work").and_then(Value::as_object) {
-        let text = |key: &str| {
-            work.get(key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-        };
-        sqlx::query(
-            "UPDATE works SET original_title=COALESCE(?,original_title),chinese_title=COALESCE(?,chinese_title),
-             english_title=COALESCE(?,english_title),developer=COALESCE(?,developer),
-             release_date=COALESCE(?,release_date),cover_url=COALESCE(?,cover_url),
-             updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",
-        )
-        .bind(text("original_title"))
-        .bind(text("chinese_title"))
-        .bind(text("english_title"))
-        .bind(text("developer"))
-        .bind(text("release_date"))
-        .bind(text("cover_url"))
-        .bind(work_id)
-        .execute(&mut **tx)
-        .await
-        .map_err(|_| "应用作品纠正失败".to_owned())?;
-    }
-    if let Some(project) = corrections.get("project").and_then(Value::as_object) {
-        let text = |key: &str| {
-            project
-                .get(key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-        };
-        sqlx::query(
-            "UPDATE patch_projects SET canonical_name=COALESCE(?,canonical_name),group_name=COALESCE(?,group_name),
-             patch_type=COALESCE(?,patch_type),summary=COALESCE(?,summary),
-             updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",
-        )
-        .bind(text("canonical_name"))
-        .bind(text("group_name"))
-        .bind(text("patch_type"))
-        .bind(text("summary"))
-        .bind(project_id)
-        .execute(&mut **tx)
-        .await
-        .map_err(|_| "应用补丁项目纠正失败".to_owned())?;
-    }
-    if let Some(version) = corrections.get("version").and_then(Value::as_object) {
-        let text = |key: &str| {
-            version
-                .get(key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-        };
-        sqlx::query(
-            "UPDATE patch_versions SET version=COALESCE(?,version),applies_to=COALESCE(?,applies_to) WHERE id=?",
-        )
-        .bind(text("version"))
-        .bind(text("applies_to"))
-        .bind(version_id)
-        .execute(&mut **tx)
-        .await
-        .map_err(|_| "应用版本纠正失败".to_owned())?;
     }
     Ok(())
 }
@@ -692,29 +612,31 @@ pub async fn publish(state: &AppState, publication_id: &str) -> Result<Value, St
     ) {
         return Err("补丁项目尚未审核通过，不能发布".into());
     }
-    if let Some(archive_id) = row.get::<Option<String>, _>("archive_id") {
-        let archive_state: Option<String> =
-            sqlx::query_scalar("SELECT state FROM archives WHERE id=?")
-                .bind(archive_id)
-                .fetch_optional(&state.db)
-                .await
-                .map_err(|_| "读取归档状态失败".to_owned())?;
-        if archive_state.as_deref() != Some("approved") {
-            return Err("归档文件尚未审核通过，不能发布".into());
-        }
-    }
-
+    let mut tx = state
+        .db
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|_| "开始发布核验失败")?;
+    crate::quarantine::gate::publish(
+        state,
+        &mut tx,
+        row.get("patch_version_id"),
+        row.get("archive_id"),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     let claimed = sqlx::query(
         "UPDATE telegram_publications SET state='sending' WHERE id=? AND state='preview' AND NOT EXISTS(SELECT 1 FROM telegram_publications other WHERE other.patch_version_id=telegram_publications.patch_version_id AND other.state IN ('sending','published'))",
     )
     .bind(publication_id)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await
     .map_err(|_| "领取发布任务失败".to_owned())?;
     if claimed.rows_affected() == 0 {
         return Err("发布任务已被其他请求领取".into());
     }
 
+    tx.commit().await.map_err(|_| "领取发布任务失败")?;
     let token = state.cfg.telegram_bot_token.as_deref().unwrap_or_default();
     let chat_id: String = row.get("chat_id");
     let text: String = row.get("preview_text");

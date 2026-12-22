@@ -8,6 +8,12 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
+fn audit_json(value: &Value) -> String {
+    let mut sanitized = value.clone();
+    crate::tools::redact_text(&mut sanitized);
+    sanitized.to_string()
+}
+
 pub async fn append_event(
     db: impl sqlx::Executor<'_, Database = sqlx::Sqlite>,
     task_id: &str,
@@ -22,7 +28,7 @@ pub async fn append_event(
     .bind(Uuid::new_v4().to_string())
     .bind(task_id)
     .bind(kind)
-    .bind(payload.to_string())
+    .bind(audit_json(payload))
     .bind(task_id)
     .fetch_one(db)
     .await
@@ -48,8 +54,8 @@ pub async fn record_tool_call(
     .bind(Uuid::new_v4().to_string())
     .bind(task_id)
     .bind(tool_name)
-    .bind(arguments.to_string())
-    .bind(result.to_string())
+    .bind(audit_json(arguments))
+    .bind(audit_json(result))
     .bind(if ok { "ok" } else { "error" })
     .bind(error_code)
     .bind(duration_ms as i64)

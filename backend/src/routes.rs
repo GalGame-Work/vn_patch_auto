@@ -32,6 +32,7 @@ const X_FORWARDED_FOR: &str = "x-forwarded-for";
 
 pub fn router(state: AppState) -> Router {
     let admin = Router::new()
+        .merge(crate::quarantine::routes())
         .route("/stats", get(stats))
         .route("/sources", get(sources).post(add_source))
         .route("/evidence", get(evidence))

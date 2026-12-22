@@ -212,6 +212,7 @@ License terms: https://www.mozilla.org/MPL/2.0/
             </div>
             <div class="task-actions">
               <a class="btn btn-sm" href={`/admin/agent/${encodeURIComponent(task.id)}`}>详情</a>
+              <a class="btn btn-sm" href={`/admin/artifacts?task=${encodeURIComponent(task.id)}`}>隔离文件</a>
               {#if task.reviewId}
                 <a class="btn btn-sm btn-ok" href={`/admin/review`}>审核</a>
               {/if}

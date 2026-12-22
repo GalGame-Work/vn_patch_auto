@@ -103,7 +103,7 @@ start_opencode() {
   fi
 
   echo "[entrypoint] 启动内置 OpenCode 服务 ${host}:${port}" >&2
-  opencode serve --hostname "$host" --port "$port" &
+  env -u VT_API_KEY -u TELEGRAM_BOT_TOKEN -u ADMIN_TOKEN -u GITHUB_TOKEN opencode serve --hostname "$host" --port "$port" &
   opencode_pid=$!
 
   i=0

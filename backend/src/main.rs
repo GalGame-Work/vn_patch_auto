@@ -10,6 +10,7 @@ mod models;
 mod net;
 mod pipeline;
 mod providers;
+mod quarantine;
 mod routes;
 mod skills;
 mod state;
@@ -25,8 +26,15 @@ use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().nth(1).as_deref() == Some("--archive-worker") {
+        quarantine::decoder::worker();
+    }
+    serve()
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -73,6 +81,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             cfg.agent.runtime.as_str()
         );
     }
+    quarantine::recover(&state).await?;
+    quarantine::scan::start(state.clone()).await?;
     agent::engine::recover(&state).await?;
     worker::start(state.clone());
 

@@ -303,59 +303,92 @@ pub async fn nas_scan(state: &AppState, args: &Value) -> ToolOutcome {
     }
     let max_entries = opt_i64(args, "max_entries", 500, 1, 2000) as usize;
     let name_contains = opt_str(args, "name_contains").map(|value| value.to_ascii_lowercase());
-    let subpath = opt_str(args, "subpath");
+    let subpath = opt_str(args, "subpath").unwrap_or_default();
+    if std::path::Path::new(&subpath).components().any(|c| {
+        !matches!(
+            c,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )
+    }) {
+        return ToolOutcome::fail("invalid_path", "只允许根目录内的相对路径");
+    }
+    tokio::task::spawn_blocking(move || {
+        nas_candidates(roots, &subpath, name_contains.as_deref(), max_entries)
+    })
+    .await
+    .unwrap_or_else(|_| ToolOutcome::fail("nas_error", "目录查询失败"))
+}
+
+// Resolve each entry against the already opened root. Never canonicalize an
+// untrusted path first: that can follow a link or visit a different mount.
+fn nas_candidates(
+    roots: Vec<std::path::PathBuf>,
+    subpath: &str,
+    needle: Option<&str>,
+    max_entries: usize,
+) -> ToolOutcome {
+    use rustix::fs::{open, openat2, Dir, Mode, OFlags, ResolveFlags};
+    use std::{fs::File, path::PathBuf};
+    let policy = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV;
+    let directory = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC;
     let mut scanned = Vec::new();
-    for root in roots {
-        let base = match &subpath {
-            Some(subpath) => {
-                let candidate = root.join(subpath);
-                match candidate.canonicalize() {
-                    Ok(path) if path.starts_with(&root) => path,
-                    _ => continue,
-                }
-            }
-            None => root.clone(),
+    let mut remaining = 50_000;
+    'roots: for (idx, root) in roots.into_iter().enumerate() {
+        let Ok(root) = open(root, directory, Mode::empty()) else {
+            continue;
         };
-        let walker = walkdir::WalkDir::new(&base)
-            .max_depth(6)
-            .follow_links(false)
-            .into_iter()
-            .filter_map(Result::ok);
-        for entry in walker {
-            if scanned.len() >= max_entries {
-                break;
-            }
-            if !entry.file_type().is_file() {
+        let mut pending = vec![(PathBuf::from(subpath), 0)];
+        while let Some((base, depth)) = pending.pop() {
+            let Ok(dir) = openat2(&root, base.join("."), directory, Mode::empty(), policy) else {
                 continue;
-            }
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if let Some(needle) = &name_contains {
-                if !name.contains(needle) {
+            };
+            let Ok(entries) = Dir::new(dir) else { continue };
+            for entry in entries.map_while(Result::ok) {
+                let Ok(name) = entry.file_name().to_str() else {
+                    continue;
+                };
+                if matches!(name, "." | "..") {
                     continue;
                 }
+                if remaining == 0 || scanned.len() >= max_entries {
+                    break 'roots;
+                }
+                remaining -= 1;
+                let path = base.join(name);
+                let Ok(fd) = openat2(
+                    &root,
+                    &path,
+                    OFlags::PATH | OFlags::CLOEXEC,
+                    Mode::empty(),
+                    policy,
+                ) else {
+                    continue;
+                };
+                let Ok(metadata) = File::from(fd).metadata() else {
+                    continue;
+                };
+                if metadata.is_dir() && depth < 5 {
+                    pending.push((path, depth + 1));
+                    continue;
+                }
+                let lower = name.to_ascii_lowercase();
+                if !metadata.is_file()
+                    || !is_candidate_archive(&lower)
+                    || needle.is_some_and(|n| !lower.contains(n))
+                {
+                    continue;
+                }
+                scanned.push(json!({
+                    "root":idx,"path":path,"file_name":name,"size_bytes":metadata.len(),
+                    "modified":metadata.modified().ok().map(|time| chrono::DateTime::<chrono::Utc>::from(time).to_rfc3339()),
+                }));
             }
-            if !is_candidate_archive(&name) {
-                continue;
-            }
-            let metadata = entry.metadata().ok();
-            scanned.push(json!({
-                "path": path.display().to_string(),
-                "file_name": entry.file_name().to_string_lossy(),
-                "size_bytes": metadata.as_ref().map(|m| m.len()).unwrap_or(0),
-                "modified": metadata
-                    .and_then(|m| m.modified().ok())
-                    .map(|time| chrono::DateTime::<chrono::Utc>::from(time).to_rfc3339()),
-            }));
-        }
-        if scanned.len() >= max_entries {
-            break;
         }
     }
     ToolOutcome::ok(json!({
         "items": scanned,
-        "truncated": scanned.len() >= max_entries,
-        "note": "只返回文件名与大小；文件未打开、未执行。",
+        "truncated": scanned.len() >= max_entries || remaining == 0,
+        "note": "仅查询目录和文件元数据，未读取内容或执行。最多遍历 50000 项、6 层。",
     }))
 }
 
@@ -383,6 +416,12 @@ fn is_candidate_archive(name: &str) -> bool {
     ]
     .iter()
     .any(|suffix| name.ends_with(suffix))
+        || name.rsplit_once('.').is_some_and(|(_, n)| {
+            n.len() >= 3
+                && n.trim_start_matches(['r', 'z'])
+                    .bytes()
+                    .all(|v| v.is_ascii_digit())
+        })
 }
 
 fn extract_title(html: &str) -> Option<String> {
@@ -447,6 +486,20 @@ fn truncate(value: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nas_listing_does_not_follow_links_even_for_the_start_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join("safe")).unwrap();
+        std::fs::write(root.join("safe/patch.rar"), b"data").unwrap();
+        std::os::unix::fs::symlink("safe", root.join("alias")).unwrap();
+        std::os::unix::fs::symlink("safe/patch.rar", root.join("other.rar")).unwrap();
+        let list = |base| nas_candidates(vec![root.to_owned()], base, None, 100).data;
+        assert_eq!(list("alias")["items"], json!([]));
+        assert_eq!(list("")["items"].as_array().unwrap().len(), 1);
+        assert_eq!(list("safe")["items"][0]["path"], "safe/patch.rar");
+    }
 
     #[test]
     fn redacts_secret_config_keys() {

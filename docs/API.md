@@ -1,4 +1,4 @@
-# Phase 1 接口说明
+# 接口说明
 
 下列管理端点需 `Authorization: Bearer <ADMIN_TOKEN>`。请求、响应均为 JSON，错误响应通常含 `error`。管理请求体上限 50 MiB。浏览器直接向 Rust 上传文本，不传可由服务器打开的本地路径。公开检索和历史检索分别授权，公开接口不返回历史原文。
 
@@ -79,3 +79,49 @@
 - `POST /api/reviews/{id}/approve` 或 `reject` 可带 `corrections`、`instructions`、`reviewer`。批准时复核新方案的归档哈希，同事务保存实体、审核结论与预览。`POST /api/publications/{id}/publish` 单独发送。`POST /api/publish/{id}` 旧入口只能使用已审核版本现有预览。Agent 没有审批或发送工具。
 - Native 与 OpenCode 通过同一权限网关使用 `history.search`，参数 `q`、`vndb_id`、`version`、`limit`、`offset`，默认 5 条，上限 10 条。返回清单引用和警告。`telegram.search` 支持按标题、正文和附件名检索，返回消息证据、原始日期、采集时间、链接、附件名与回复编号。历史引用不能冒充 `plan.submit` 的来源证据 ID。
 - OpenCode 回调 `POST /api/mcp/{task_id}`，使用独立 Bearer `AGENT_MCP_TOKEN`。适配器在注册 MCP 时附带 `X-Run-Id`。每次领取生成新的运行标识，过期运行不能调用工具。`agent.finish` 是 Native 循环的结束指令，不计为业务工具调用。
+
+## 文件隔离区
+
+以下接口均要求管理员 Bearer 令牌。先在 `/admin/artifacts` 创建独立任务或从已有任务进入。不要在 URL、任务目标、指令、文件名、日志或复核意见里传递凭据。
+
+| 请求 | 参数与返回 |
+| --- | --- |
+| `POST /api/artifacts` | JSON `{}` 创建暂停的调查任务，返回 `task_id`。可选 `goal`、`runtime`，后者取 `native` 或 `opencode`。需要 Agent 时再恢复任务 |
+| `GET /api/artifacts` | `task_id`、`analysis_id`、`offset`、`limit`、`q`、`active` 可选。缺省列原件，给出分析编号则列内部条目。`active=true` 筛重点文件。每页默认 30，最多 200，返回 `items`、`total`、`scanner` 等 |
+| `GET /api/artifacts/{id}` | 重新读取并校验文件，返回原名、来源、时间、父编号、深度、哈希、静态 `metadata`、`manifest`、`coverage`、`scan`、`permission` 与 `review`。目录无哈希。大文件请求可能耗时较长 |
+| `POST /api/artifact-upload/{task}?name=...` | `name` 按 UTF-8 URL 编码。单文件原始字节流，附准确的 `Content-Length`，不使用 multipart，不接受 `Content-Range`。每卷一次，成功返回作业 `id` 与 `result.id`。`patch_test=true` 仅限主动授权的无害差分测试输入 |
+| `GET /api/artifact-nas?q=...` | 显式枚举配置的只读目录，最多遍历 6 层、50000 项，最多返回 100 个候选。检查 `ok`、`error`、`data.truncated` 及 `data.items` 中的 `root`、`path`、`size_bytes`。目录遍历本身也可能产生网络流量 |
+| `POST /api/artifact-jobs` | 创建接收、分析或差分作业，返回 `id`。任务和作业有不同的编号与状态 |
+| `GET /api/artifact-jobs?task_id=...` | 最近 100 个作业。`progress` 为字节，`expected` 可能为空，`error`、`result` 包含失败信息或分析摘要。`state=complete` 时仍需检查 `result.complete` |
+| `POST /api/artifact-jobs/{id}/{action}` | `pause`、`cancel`、`resume`。暂停和取消异步清理。管理端作业恢复时从头处理，本地上传需重选，Agent 作业由原任务重跑 |
+| `POST /api/artifacts/{id}` | 检测和复核决定。返回当前检测状态，后续通过详情读取。操作依据记录在 `GET /api/tasks/{task_id}` 的事件中 |
+
+### 作业请求体
+
+```json
+{"operation":"nas","task_id":"<任务编号>","root":0,"path":"子目录/示例.part1.rar"}
+```
+
+`download` 使用公开 `url` 和可选的 `name`。NAS 和下载均完整复制原件。另一个分卷单独创建接收作业。得到每个作业的 `result.id` 后按卷序提交。
+
+```json
+{"operation":"inspect","task_id":"<任务编号>","ids":["<首卷文件编号>","<第二卷文件编号>"]}
+```
+
+只在此管理请求的专用 `credential` 字段传入已明确提供的密码，最多 1024 字节，不能含 NUL。重启后需重新提供。完整性失败不会提交子文件。嵌套部分失败时可以用相同原件组发起新的 `inspect`，旧记录保留。单个独立归档使用只有一个元素的 `ids`。
+
+`patch` 使用 `action=create` 或 `apply`，`target_path` 指向旧文件，`patch_path` 分别指向新文件或差分文件，均传本任务文件编号或沙箱相对标识。`apply` 还需 `expected_sha256`。参见 [差分工具](ARCHIVE_ANALYSIS.md#差分工具)。
+
+### 授权和复核
+
+```json
+{"action":"hold","sha256":"<当前文件的实测 SHA-256>","reason":"说明与文件类型不一致，等待复核"}
+```
+
+`hash` 只准查询，`public` 要求整组分析完整、不含疑似凭据、单文件不超过 650 MB，并单独设置 `confirm_public_upload=true`，允许查询未命中后一次公开上传。`none` 撤销授权。`hold`、`reject`、`reviewed` 仅改变人工状态。上述操作均需正确摘要和非空理由，理由最多 1024 字节。`retry` 使用现有授权申请检测，不新增权限。有效报告可复用。详见 [检测与放行规则](SECURITY_SCANNING.md)。
+
+### Agent 工具边界
+
+`artifact.list` 查任务原件，`artifact.download` 接收公开下载，`archive.inspect` 读取 `id`、`path` 或有序 `ids`。`archive.manifest` 查文件及组摘要，`archive.entries` 按 `analysis_id`、`q`、`offset`、`limit` 分页，默认 8 条、上限 12 条。`artifact.detail`、`scan.report`、`scan.request` 按 `id` 调用。服务端从运行上下文取任务编号。Agent 无授权、密码输入、任意文件读取、审批或发送工具。`duplicate.check` 接受实测 `fingerprint` 召回候选。`binary_patcher.run` 还提供静态 `info`。
+
+`plan.submit` 需要原始来源证据和完整分卷组的 `storage_path`。`artifact_blocked` 表示文件身份、分析、授权、检测或复核存在阻断。`planned_plan` 只记录输入，可信结果在 `normalized` 中。正式清单由后端写入，分卷文件各自入库，内部条目关联首卷。旧 `/api/review/{id}/approve` 和 `/api/publish/{id}` 共用同样的批准和发布检查。

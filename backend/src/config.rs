@@ -86,6 +86,9 @@ impl AgentConfig {
 
 #[derive(Clone)]
 pub struct Config {
+    pub limits: Limits,
+    pub vt_key: Option<String>,
+    pub vt_ttl: i64,
     pub database_url: String,
     pub host: String,
     pub port: u16,
@@ -111,6 +114,9 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            limits: Limits::default(),
+            vt_key: None,
+            vt_ttl: 604800,
             database_url: "sqlite:./vn_patch.db".into(),
             host: "0.0.0.0".into(),
             port: 8080,
@@ -150,6 +156,47 @@ impl Default for Config {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct Limits {
+    pub file: u64,
+    pub task: u64,
+    pub total: u64,
+    pub expanded: u64,
+    pub entries: usize,
+    pub depth: usize,
+    pub seconds: u64,
+    pub memory: u64,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            file: 8 << 30,
+            task: 64 << 30,
+            total: 128 << 30,
+            expanded: 32 << 30,
+            entries: 50000,
+            depth: 4,
+            seconds: 1800,
+            memory: 1536 << 20,
+        }
+    }
+}
+impl Limits {
+    fn from_env() -> Self {
+        let d = Self::default();
+        let bytes = |name, default| env_parse::<u64>(name, default).clamp(1, 1 << 50);
+        Self {
+            file: bytes("ARTIFACT_FILE_BYTES", d.file),
+            task: bytes("ARTIFACT_TASK_BYTES", d.task),
+            total: bytes("ARTIFACT_TOTAL_BYTES", d.total),
+            expanded: bytes("ARTIFACT_EXPANDED_BYTES", d.expanded),
+            entries: env_parse("ARTIFACT_ENTRIES", d.entries).clamp(1, 100000),
+            depth: env_parse("ARTIFACT_DEPTH", d.depth).clamp(1, 12),
+            seconds: env_parse("ARTIFACT_SECONDS", d.seconds).clamp(1, 86400),
+            memory: bytes("ARTIFACT_MEMORY_BYTES", d.memory),
+        }
+    }
+}
 fn env_nonempty(key: &str) -> Option<String> {
     env::var(key)
         .ok()
@@ -246,6 +293,9 @@ impl Config {
             host: env_nonempty("HOST").unwrap_or_else(|| "0.0.0.0".into()),
             port: env_parse("PORT", 8080u16),
             admin_token: env_nonempty("ADMIN_TOKEN"),
+            limits: Limits::from_env(),
+            vt_key: env_nonempty("VT_API_KEY"),
+            vt_ttl: env_parse("VT_TTL_SECONDS", 604800_i64).clamp(60, 2592000),
             telegram_bot_token: env_nonempty("TELEGRAM_BOT_TOKEN"),
             telegram_chat_id: env_nonempty("TELEGRAM_CHAT_ID"),
             publish_mode: publish_mode.into(),

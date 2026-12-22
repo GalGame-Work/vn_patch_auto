@@ -4,7 +4,9 @@
 
 面向视觉小说汉化补丁的采集、识别、归档、审核、检索与 Telegram 发布服务。
 
-Phase 1 已接入历史清单和 Telegram Desktop 消息证据。可从 [实测报告](docs/PHASE1_REPORT.md)、[归档格式与统计口径](docs/ARCHIVE_FORMAT.md)、[管理 API](docs/API.md)、[部署与升级](docs/DEPLOYMENT.md) 和 [路线图](docs/ROADMAP.md) 开始。
+在 `/admin/artifacts` 接收本地文件、公开下载或只读 NAS 原件。无需配置模型和查毒服务即可隔离分析。入库需完整的逐文件检测和人工批准，发送另行确认。先读 [Phase 2 验收与限制](docs/PHASE2_REPORT.md)、[静态分析](docs/ARCHIVE_ANALYSIS.md)、[检测授权](docs/SECURITY_SCANNING.md) 和 [部署与升级](docs/DEPLOYMENT.md)。
+
+历史资料见 [Phase 1 实测](docs/PHASE1_REPORT.md)、[增量 3 调查](docs/INCREMENT3.md) 和 [归档格式与统计口径](docs/ARCHIVE_FORMAT.md)。另见 [管理 API](docs/API.md) 和 [路线图](docs/ROADMAP.md)。
 
 系统采用 **Agent-first** 架构：自主 Agent 负责理解来源、规划步骤、选择工具与处理异常；Rust/Axum 后端负责确定性校验、状态持久化、权限边界和工具执行；SQLite 是唯一可信的持久化状态来源；SvelteKit 管理端是 Agent 的监控、配置与人工干预工作台。
 
@@ -47,7 +49,7 @@ Phase 1 已接入历史清单和 Telegram Desktop 消息证据。可从 [实测�
 
 - Agent 任务：持久化、排队并发限制、暂停/恢复/取消/重跑、步骤与工具调用预算、循环纠正、可重试错误自动重试、上下文压缩（单条工具结果截断 + 旧结果压缩）、完整事件轨迹、token/成本统计、重启恢复。
 - 两种运行时：`native`（OpenAI 兼容 Chat Completions + 工具调用）与 `opencode`（MCP 远程工具回传）。运行时通过 Adapter 隔离，可继续扩展其他供应商。
-- 工具系统：来源列表/抓取、网页抓取、Telegram 历史检索、NAS 扫描、下载与 SHA-256、ZIP/TAR 归档分析、README 读取、VNDB 查询、已有补丁检索、重复检测、补丁分类、命名、清单、Binary-Patcher-Rs、发布文案、归档方案提交、任务结束。
+- 两种 Runtime 共享来源与历史检索、下载、分卷分析、清单分页、README 和 PE 线索、检测申请与报告、VNDB、去重、分类、命名、Binary-Patcher-Rs、文案和方案工具。
 - 类 Skills 的 Markdown 知识库：启动时只加载索引，Agent 按需 `skill.load`；新增来源类型优先扩展技能与工具，而不是改核心流程。
 - 数据模型区分作品、VNDB 发行版、补丁项目、补丁版本、归档文件、来源证据及修订、Agent 任务、工具调用、人工审核与 Telegram 发布。
 - 确定性策略门：排除游戏本体、体验版和纯 AI/机翻；来源链接、SHA-256、归档路径、重复归档与命名均再次校验。
@@ -60,10 +62,10 @@ Phase 1 已接入历史清单和 Telegram Desktop 消息证据。可从 [实测�
 
 ## 安全边界
 
-- 下载后保留原件、原始来源与实测哈希，禁止运行补丁、安装程序或附带脚本。查毒是入库核查要求。当前下载结果为 `not_scanned`，**Phase 2 才接入 VirusTotal**。先查哈希报告，仅在明确允许公开送检时上传。失败、不可扫、无结论、可疑或检出均需隔离，禁止自动放行。审核前禁止覆盖 NAS，原件、处理与变更需可追溯。
+- 保留原件、来源与实测哈希。VirusTotal v3 默认关闭，哈希外查和公开上传分别授权。公开送检可能共享完整样本，禁止上传私有、权属不明或含凭据的文件。原件与内部文件分别核查，未扫描、过期、失败、不完整、可疑或检出都阻止放行。禁止覆盖 NAS。
 - 外网访问只允许公网 HTTP(S)：拒绝凭据、本机/私网/`.local`/`.home.arpa` 地址；每次 DNS 解析都要求全部地址为公网并固定解析结果。重定向最多 5 跳，每跳重新校验，禁止 HTTPS 降级。
-- 下载限制大小，不执行下载内容；归档分析不解压、不跟随符号链接，检查路径穿越与压缩炸弹，只读取有限大小的文本条目。
-- 文件操作限制在 Agent 沙箱与只读 NAS 根目录内；Binary-Patcher-Rs 直接调用可执行文件，不经过 shell，并校验输入路径。
+- RAR4/5、7Z、ZIP、TAR 和常用 TAR 压缩格式由 Linux 隔离进程流式解码。接收和分析均占用沙箱空间，NAS 导入会传输整份文件。生产部署需要 Landlock ABI 3、seccomp、openat2 与足够磁盘空间。
+- 禁止运行补丁、安装器或附带脚本。Binary-Patcher-Rs 仅处理管理员明确标记的本地测试输入与其派生文件，默认未配置。
 - OpenCode 等通用运行时只暴露 MCP 工具，不授予 Shell、任意代码执行或任意文件修改能力。
 - 不要将凭据写进任务输入、清单或消息导出。工具结果和证据可进入模型上下文，使用远端模型前须确认数据可发送。
 - 管理接口使用常量时间比较的 Bearer 令牌；浏览器只在当前标签页 `sessionStorage` 保存。
@@ -131,6 +133,7 @@ podman build \
 
 ## 管理端工作台
 
+- `/admin/artifacts` 在指定任务下接收原件、选择分卷、查看目录树、按文件授权检测或记录复核依据。NAS 查询需主动操作，接收会传输完整文件。
 - `/admin/history` 选择单份、多份或目录，核对来源与批次后预览、确认。可按作品、版本、组名和批次查原始行，筛选同名、疑似重复、分卷、辅助记录，导出异常 JSONL。
 - `/admin/import` 导入频道历史并核对关联。明确匹配也要人工确认，可填写其他记录编号修正或解除。历史导入不会运行 Agent、发帖或创建正式归档。
 - `/admin/agent`：导入来源并创建任务；按状态筛选；暂停、恢复、取消、重跑。
@@ -155,6 +158,7 @@ podman build \
 
 管理接口需 `Authorization: Bearer <ADMIN_TOKEN>`。MCP 有独立令牌和运行标识。
 
+- [隔离区接口](docs/API.md#文件隔离区) 包括 `/api/artifacts`、`/api/artifact-jobs`、`/api/artifact-upload/{task}` 和 `/api/artifact-nas`。
 - 任务：`GET/POST /api/tasks`，`GET /api/tasks/{id}`，`POST /api/tasks/{id}/pause|resume|cancel|rerun|instructions`
 - 审核：`GET /api/reviews`，`GET /api/reviews/{id}`，`POST /api/reviews/{id}/approve|reject`
 - 发布：`GET /api/publications`，`POST /api/publications/{id}/publish`

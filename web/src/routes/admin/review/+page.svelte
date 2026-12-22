@@ -123,6 +123,7 @@ License terms: https://www.mozilla.org/MPL/2.0/
           </p>
 
           {#if item.taskId}
+            <a class="small" href={`/admin/artifacts?task=${encodeURIComponent(item.taskId)}`}>核对文件、分卷和查毒证据</a>
             <p class="small"><a href={`/admin/agent/${encodeURIComponent(item.taskId)}`}>查看 Agent 任务详情、工具轨迹与完整方案 →</a></p>
           {/if}
 

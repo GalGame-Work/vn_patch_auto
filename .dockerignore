@@ -3,6 +3,7 @@
 .env.*
 !.env.example
 /target
+/agent_sandbox
 /web/node_modules
 /web/.svelte-kit
 /web/build

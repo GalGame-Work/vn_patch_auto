@@ -6,6 +6,7 @@
 *.db-wal
 *.db-journal
 /target/
+/agent_sandbox/
 /scripts/__pycache__/
 /web/node_modules/
 /web/.svelte-kit/

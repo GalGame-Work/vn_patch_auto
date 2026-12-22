@@ -6,7 +6,7 @@ use sqlx::SqlitePool;
 use std::{
     collections::{HashMap, VecDeque},
     net::IpAddr,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -125,6 +125,7 @@ impl Sandbox {
     }
 
     /// 解析只读路径。相对路径以沙箱为基准；绝对路径必须位于沙箱或 NAS 根目录。
+    #[cfg(test)]
     pub fn resolve_read(&self, input: &str) -> Result<PathBuf, String> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
@@ -136,7 +137,7 @@ impl Sandbox {
         let raw = PathBuf::from(trimmed);
         if raw
             .components()
-            .any(|component| matches!(component, Component::ParentDir))
+            .any(|component| matches!(component, std::path::Component::ParentDir))
         {
             return Err("路径不得包含 ..".into());
         }
@@ -156,6 +157,7 @@ impl Sandbox {
     }
 
     /// 解析写入路径。只允许沙箱内；父目录会被创建并 canonicalize，防止符号链接逃逸。
+    #[cfg(test)]
     pub fn resolve_write(&self, input: &str) -> Result<PathBuf, String> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
@@ -165,7 +167,11 @@ impl Sandbox {
             return Err("路径包含非法字符".into());
         }
         let raw = PathBuf::from(trimmed);
-        if raw.is_absolute() || raw.components().any(|c| matches!(c, Component::ParentDir)) {
+        if raw.is_absolute()
+            || raw
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
             return Err("写入路径必须是沙箱内的相对路径，且不得包含 ..".into());
         }
         let candidate = self.root.join(raw);
@@ -186,6 +192,7 @@ impl Sandbox {
         Ok(parent.join(file_name))
     }
 
+    #[cfg(test)]
     pub fn allowed_read(&self, path: &Path) -> bool {
         path.starts_with(&self.root) || self.nas_roots.iter().any(|root| path.starts_with(root))
     }

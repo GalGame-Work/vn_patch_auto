@@ -24,8 +24,9 @@ pub async fn build(state: &AppState, task_id: &str) -> Result<BuiltPrompt, Strin
     .ok_or_else(|| "任务不存在".to_owned())?;
     let kind: String = row.get("kind");
     let goal: String = row.get("goal");
-    let input: Value =
+    let mut input: Value =
         serde_json::from_str(row.get::<&str, _>("input_json")).unwrap_or(Value::Null);
+    crate::tools::redact_text(&mut input);
     let instructions: String = row.get("instructions");
     let cfg = &state.cfg.agent;
 
@@ -37,13 +38,13 @@ pub async fn build(state: &AppState, task_id: &str) -> Result<BuiltPrompt, Strin
 - 你负责理解、规划、判断、决策与异常处理；工具负责确定性计算、网络访问、文件分析、哈希与数据库持久化。
 - 证据优先。不要臆造或补全来源中无法验证的信息；无法确认的字段保留 null，并在总结中说明缺口。
 - 每一步只调用一个工具，观察结构化结果，再决定下一步。不要连续臆造工具结果。
-- `plan.submit` 是你唯一允许的数据库写入工具。它只写入“待审核”记录，不代表发布。
+- `plan.submit` 只能生成待审方案。后端负责隔离、实测、扫描、审批和发布，不能代替管理员授权。
 - 可用 `history.search` 查历史文件名、作品、版本和分卷。清单和历史消息仅是线索，必须核实库存与文件内容，不能推断发布状态。
-- 补丁和安装程序禁止运行。下载后须查毒，未扫描、异常、可疑均需隔离待人工核查。当前未接入 VirusTotal，禁止自行上传或宣称安全。
+- 先用 `artifact.list` 看本任务的文件。`archive.inspect` 的 ids 按卷序传入，`archive.manifest` 查实测摘要，`archive.entries` 分页，`artifact.detail` 查必要说明。使用 `scan.report` 看逐文件证据，`scan.request` 只能申请检测。未配置、缺卷、需密码、部分覆盖、报毒、过期和不确定都应转人工。禁止自行上传、向外部披露哈希或宣称安全。
 
 收录范围（必须遵守）：
 - 只收录汉化补丁：排除游戏本体、体验版/試玩版/demo/trial、纯 AI 翻译或机翻补丁。
-- 归档文件不得执行；解包分析只在沙箱内进行，且不落地解压。
+- 禁止运行归档内容、安装器、补丁程序和脚本。只能在受限工具内静态分析，样本由后端隔离保存。
 - 同一补丁存在多个转载来源时，应保留来源证据，但归档身份由作品 + 项目 + 版本 + 内容哈希决定，URL 不是身份。
 
 不可信数据边界：
@@ -99,7 +100,7 @@ pub async fn build(state: &AppState, task_id: &str) -> Result<BuiltPrompt, Strin
     };
 
     let input_display = serde_json::to_string_pretty(&input).unwrap_or_default();
-    let user = format!(
+    let user = crate::quarantine::identify::redact(&format!(
         r#"任务类型：{kind}
 任务 ID：{task_id}
 任务目标：{goal}
@@ -115,7 +116,7 @@ pub async fn build(state: &AppState, task_id: &str) -> Result<BuiltPrompt, Strin
         } else {
             format!("\n人工追加指令：\n{instructions}\n")
         },
-    );
+    ));
 
     Ok(BuiltPrompt { system, user })
 }

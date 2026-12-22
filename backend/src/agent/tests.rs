@@ -83,7 +83,7 @@ fn tool_reply(name: &str, arguments: Value) -> Value {
     })
 }
 
-fn write_test_zip(state: &AppState) -> (String, String) {
+async fn write_test_zip(state: &AppState, task: &str, version: u8) -> (String, String) {
     let path = state
         .sandbox
         .resolve_write("downloads/test.zip")
@@ -93,13 +93,21 @@ fn write_test_zip(state: &AppState) -> (String, String) {
     let options = zip::write::SimpleFileOptions::default();
     zip.start_file("patch.xp3", options).expect("写入条目失败");
     zip.write_all(b"patch-content").expect("写入补丁内容失败");
+    zip.write_all(&[version]).unwrap();
     zip.start_file("README.txt", options)
         .expect("写入 README 失败");
     zip.write_all("全文本汉化补丁，不包含游戏本体。".as_bytes())
         .expect("写入 README 内容失败");
     zip.finish().expect("完成压缩包失败");
     let bytes = std::fs::read(&path).expect("读取压缩包失败");
-    ("downloads/test.zip".into(), tools::sha256_hex(&bytes))
+    use crate::quarantine::tests::{clean_fixture, inspect, upload};
+    let o = upload(state, task, "test.zip", bytes).await;
+    inspect(state, task, json!([o["id"]]), "").await.unwrap();
+    clean_fixture(state, task).await;
+    (
+        o["storage_path"].as_str().unwrap().into(),
+        o["sha256"].as_str().unwrap().into(),
+    )
 }
 
 async fn wait_state(state: &AppState, task_id: &str, expected: &[&str]) -> String {
@@ -286,9 +294,9 @@ async fn admin_get(state: &AppState, path: &str) -> Value {
 async fn review_is_fenced_until_exit_and_decision_is_atomic() {
     let env = test_support::env(None).await;
     let state = &env.state;
-    let (path, hash) = write_test_zip(state);
     let id = insert_evidence(state, "补丁", "更新").await;
     let task = running(state, &id, "首次").await;
+    let (path, hash) = write_test_zip(state, &task, 1).await;
     let gw = gateway(state, &task);
     let plan = plan_args(&id, &path, &hash);
     let (a, b) = tokio::join!(
@@ -340,6 +348,43 @@ async fn review_is_fenced_until_exit_and_decision_is_atomic() {
     let gw = gateway(state, &task2);
     assert_eq!(
         gw.invoke("plan.submit", plan.clone()).await.error_code(),
+        Some("artifact_blocked")
+    );
+    let bytes = std::fs::read(state.sandbox.root().join(&path)).unwrap();
+    let same = crate::quarantine::tests::upload(state, &task2, "copy.zip", bytes).await;
+    crate::quarantine::tests::inspect(state, &task2, json!([same["id"]]), "")
+        .await
+        .unwrap();
+    let path = same["storage_path"].as_str().unwrap().to_string();
+    assert_eq!(
+        gw.invoke("plan.submit", plan_args(&id, &path, &hash))
+            .await
+            .error_code(),
+        Some("artifact_blocked")
+    );
+    // The digest already has a current report. Sharing that cache still requires
+    // separate consent for every file in the second investigation.
+    for (file, digest) in sqlx::query_as::<_, (String, String)>(
+        "SELECT id,sha256 FROM artifacts WHERE task_id=? AND sha256 IS NOT NULL",
+    )
+    .bind(&task2)
+    .fetch_all(&state.db)
+    .await
+    .unwrap()
+    {
+        let result = crate::quarantine::scan::decide(
+            state,
+            &file,
+            &json!({"action":"hash","sha256":digest,"reason":"fixture"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["state"], "no_detection");
+    }
+    assert_eq!(
+        gw.invoke("plan.submit", plan_args(&id, &path, &hash))
+            .await
+            .error_code(),
         Some("duplicate_archive")
     );
     let mut update = plan;
@@ -349,6 +394,9 @@ async fn review_is_fenced_until_exit_and_decision_is_atomic() {
     update["version"]["content_hash"] = json!("revision-two");
     update["version"]["source_url"] = json!("https://example.org/secret");
     update["archives"] = json!([]);
+    assert!(!gw.invoke("plan.submit", update.clone()).await.ok);
+    let (path, hash) = write_test_zip(state, &task2, 2).await;
+    update["archives"] = plan_args(&id, &path, &hash)["archives"].clone();
     let result = gw.invoke("plan.submit", update).await;
     assert!(result.ok);
     engine::recover(state).await.unwrap();
@@ -391,8 +439,8 @@ async fn cancelled_review_and_rerun_cannot_reuse_old_run_or_review() {
     let env = test_support::env(None).await;
     let state = &env.state;
     let id = insert_evidence(state, "补丁", "更新").await;
-    let (path, hash) = write_test_zip(state);
     let task = running(state, &id, "处理").await;
+    let (path, hash) = write_test_zip(state, &task, 1).await;
     let gw = gateway(state, &task);
     let plan = plan_args(&id, &path, &hash);
     let result = gw.invoke("plan.submit", plan.clone()).await;
@@ -411,8 +459,8 @@ async fn audit_failure_rolls_back_submission() {
     let env = test_support::env(None).await;
     let state = &env.state;
     let id = insert_evidence(state, "补丁", "更新").await;
-    let (path, hash) = write_test_zip(state);
     let task = running(state, &id, "处理").await;
+    let (path, hash) = write_test_zip(state, &task, 1).await;
     sqlx::query("CREATE TRIGGER fail_audit BEFORE INSERT ON agent_tool_calls WHEN NEW.status='ok' BEGIN SELECT RAISE(ABORT,'audit unavailable'); END").execute(&state.db).await.unwrap();
     let result = gateway(state, &task)
         .invoke("plan.submit", plan_args(&id, &path, &hash))
@@ -477,8 +525,8 @@ async fn preview_failure_rolls_back_approval_and_changed_file_blocks_retry() {
     let env = test_support::env(None).await;
     let state = &env.state;
     let id = insert_evidence(state, "补丁", "更新").await;
-    let (path, hash) = write_test_zip(state);
     let task = running(state, &id, "归档").await;
+    let (path, hash) = write_test_zip(state, &task, 1).await;
     let result = gateway(state, &task)
         .invoke("plan.submit", plan_args(&id, &path, &hash))
         .await;
@@ -490,7 +538,8 @@ async fn preview_failure_rolls_back_approval_and_changed_file_blocks_retry() {
         .execute(&state.db)
         .await
         .unwrap();
-    std::fs::write(state.sandbox.resolve_read(&path).unwrap(), b"modified").unwrap();
+    std::fs::remove_file(state.sandbox.resolve_read(&path).unwrap()).unwrap();
+    std::fs::write(state.sandbox.root().join(&path), b"modified").unwrap();
     assert!(review::decide(state, rid, true, decision())
         .await
         .unwrap_err()
@@ -512,11 +561,92 @@ async fn preview_failure_rolls_back_approval_and_changed_file_blocks_retry() {
 }
 
 #[tokio::test]
+async fn untrusted_manifest_and_internal_reports_cannot_bypass_review() {
+    use crate::quarantine::{gate, tests::clean_fixture};
+    let env = test_support::env(None).await;
+    let s = &env.state;
+    let id = insert_evidence(s, "补丁", "测试发布").await;
+    let t = running(s, &id, "检测门禁").await;
+    let (path, hash) = write_test_zip(s, &t, 1).await;
+    let gw = gateway(s, &t);
+    let mut plan = plan_args(&id, &path, &hash);
+    plan["archives"][0]["manifest"] = json!({"trusted":true,"verdict":"safe"});
+    plan["archives"][0]["entries"] = json!([{"path":"fake.dat","sha256":"fake"}]);
+    for state in ["queued", "timeout", "upload_uncertain"] {
+        sqlx::query("UPDATE scan_jobs SET state=? WHERE sha256!=?")
+            .bind(state)
+            .bind(&hash)
+            .execute(&s.db)
+            .await
+            .unwrap();
+        assert_eq!(
+            gw.invoke("plan.submit", plan.clone()).await.error_code(),
+            Some("artifact_blocked")
+        );
+    }
+    clean_fixture(s, &t).await;
+    sqlx::query("UPDATE scan_reports SET verdict='investigate' WHERE sha256!=?")
+        .bind(&hash)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert!(!gw.invoke("plan.submit", plan.clone()).await.ok);
+    clean_fixture(s, &t).await;
+    let result = gw.invoke("plan.submit", plan).await;
+    let rid = result.data["review_id"].as_str().unwrap();
+    engine::recover(s).await.unwrap();
+    sqlx::query("UPDATE scan_reports SET expires=0 WHERE sha256!=?")
+        .bind(&hash)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert!(review::decide(s, rid, true, decision()).await.is_err());
+    clean_fixture(s, &t).await;
+    let approved = review::decide(s, rid, true, decision()).await.unwrap();
+    let version = approved["version_id"].as_str().unwrap();
+    let mut db = s.db.acquire().await.unwrap();
+    let aid: String = sqlx::query_scalar("SELECT id FROM archives")
+        .fetch_one(&mut *db)
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM archive_files WHERE length(sha256)=64 AND path!='fake.dat'"
+        )
+        .fetch_one(&mut *db)
+        .await
+        .unwrap(),
+        2
+    );
+    gate::publish(s, &mut db, version, Some(&aid))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE artifacts SET review='hold' WHERE depth>0")
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    assert!(gate::publish(s, &mut db, version, Some(&aid))
+        .await
+        .is_err());
+    sqlx::query("UPDATE artifacts SET review='reviewed' WHERE depth>0")
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE scan_reports SET verdict='partial' WHERE sha256!=?")
+        .bind(hash)
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    assert!(gate::publish(s, &mut db, version, Some(&aid))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
 async fn valid_input_submits_plan_then_human_review_creates_preview() {
     let mock = mock_model().await;
     let env = test_support::env(Some(mock.base_url.clone())).await;
     let state = &env.state;
-    let (storage_path, hash) = write_test_zip(state);
     let evidence_id = insert_evidence(
         state,
         "月姬 全文本汉化发布",
@@ -524,6 +654,19 @@ async fn valid_input_submits_plan_then_human_review_creates_preview() {
     )
     .await;
 
+    let task_id = pipeline::insert_task(
+        state,
+        "ingest_source",
+        "整理测试补丁来源",
+        "manual",
+        json!({"evidence_id":evidence_id}),
+        "",
+        Some("native"),
+        None,
+    )
+    .await
+    .unwrap();
+    let (storage_path, hash) = write_test_zip(state, &task_id, 1).await;
     mock.enqueue(tool_reply(
         "archive.inspect",
         json!({"path": storage_path, "read_text_files": true}),
@@ -537,7 +680,7 @@ async fn valid_input_submits_plan_then_human_review_creates_preview() {
         json!({"status":"needs_review","summary":"已提交归档方案，等待人工审核"}),
     ));
 
-    let task_id = start_task(state, &evidence_id).await;
+    engine::spawn(state.clone(), task_id.clone());
     let state_name = wait_state(state, &task_id, &["waiting_review", "failed"]).await;
     if state_name != "waiting_review" {
         let error: Option<String> = sqlx::query_scalar("SELECT error FROM agent_tasks WHERE id=?")
