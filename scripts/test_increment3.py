@@ -9,6 +9,18 @@ import increment3
 
 
 class IncrementTests(TestCase):
+    def test_export_omits_url_and_refuses_credentials(self):
+        number = increment3.post_number({"原帖": "https://example.org/sensitive-marker/2175"})
+        self.assertEqual(number, 2175)
+        report = {"post": number}
+        increment3.check_export(report, "one.rar\n", "sensitive-marker")
+        for data, name in [
+            ({"nested": ["sensitive-marker"]}, "one.rar"),
+            (report, "sensitive-marker.rar"),
+        ]:
+            with self.assertRaisesRegex(ValueError, "refusing to export"):
+                increment3.check_export(data, name, "sensitive-marker")
+
     def test_snapshot_rejects_changes_before_analysis(self):
         blobs = {"VN合集归档增量3/Filelist.txt": base64.b64encode(b"wrong").decode()}
         with self.assertRaisesRegex(ValueError, "pinned snapshot"):

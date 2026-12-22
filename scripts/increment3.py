@@ -131,6 +131,16 @@ def work_ids(value):
     return {key for field in fields for key in field.split("&")}
 
 
+def post_number(row):
+    # Public links can repeat a supplied credential. Only the message number is needed.
+    return int(row["原帖"].rsplit("/", 1)[-1])
+
+
+def check_export(report, candidate, secret):
+    if secret in candidate or secret in json.dumps(report, ensure_ascii=False, indent=2):
+        raise ValueError("credential in output, refusing to export")
+
+
 def compare(ref, measured=None):
     report = {"snapshot": REF, "status": "metadata_only" if measured is None else "candidate_only"}
     lists = {}
@@ -162,9 +172,7 @@ def compare(ref, measured=None):
         rows = list(csv.DictReader(src, delimiter="\t"))
     report["reviewed_rows"] = len(rows)
     report["between_torrents"] = [
-        r["原帖"]
-        for r in rows
-        if r["状态"] == "无法匹配" and 2150 < int(r["原帖"].split("/")[-1]) < 2276
+        post_number(r) for r in rows if r["状态"] == "无法匹配" and 2150 < post_number(r) < 2276
     ]
     for tag, names in [("historical", lists[3]), ("measured", measured)]:
         if names is None:
@@ -178,7 +186,7 @@ def compare(ref, measured=None):
             if aligned or related:
                 hits.append(
                     {
-                        "post": r["原帖"],
+                        "post": post_number(r),
                         "status": r["状态"],
                         "name_candidates": aligned,
                         "id_candidates": related,
@@ -220,12 +228,14 @@ def analyze(args):
                     raise ValueError("credential too long")
                 secret = f.read(1025).decode("utf-8-sig").rstrip("\r\n")
             secret = re.sub(r"^(?:password|密码|解压密码)\s*[:：]\s*", "", secret, flags=re.IGNORECASE)
-            if not secret or "\n" in secret or len(secret.encode()) > 1024:
+            if not secret or any(c in secret for c in "\r\n\0") or len(secret.encode()) > 1024:
                 raise ValueError("expected a single explicitly supplied credential")
             analysis = api.inspect(ids, secret)["result"]
             if not analysis["integrity"] or not analysis["readable"]:
                 raise ValueError("outer integrity could not be verified")
             measured = []
+            parents = {}
+            outer_ids = []
             count = 0
             for offset in range(0, analysis["entry_count"], 200):
                 page = api.call(
@@ -233,12 +243,28 @@ def analyze(args):
                 )
                 count += len(page["items"])
                 for o in page["items"]:
+                    parents[o["id"]] = o["parent_id"]
                     if o["depth"] == 1 and o["sha256"]:
                         measured.append({k: o[k] for k in ("file_name", "size_bytes", "sha256", "kind")})
-            if not measured or count != analysis["entry_count"]:
+                        outer_ids.append(o["id"])
+            if not measured or count != analysis["entry_count"] or len(parents) != count:
                 raise ValueError("incomplete manifest")
             measured.reverse()
             names = [o["file_name"] for o in measured]
+            line_numbers = {key: n for n, key in enumerate(reversed(outer_ids), 1)}
+            warnings = []
+            for text in analysis["warnings"]:
+                # Replace ephemeral object IDs with stable references to candidate lines.
+                key = next((p.rstrip(":") for p in text.split() if p.rstrip(":") in parents), None)
+                parent = key
+                while parent in parents and parent not in line_numbers:
+                    parent = parents[parent]
+                warnings.append(
+                    {
+                        "line": line_numbers.get(parent),
+                        "reason": text.replace(key, "").strip(": ") if key else text,
+                    }
+                )
             report = compare(args.ref, names)
             report.update(
                 proof=proof,
@@ -246,10 +272,18 @@ def analyze(args):
                 nested_complete=analysis["complete"],
                 outer_integrity=analysis["integrity"],
                 measured_entries=count,
-                warnings=analysis["warnings"],
+                warnings=warnings,
+                unresolved=analysis["risk_summary"]["unresolved"],
+                file_count=analysis["file_count"],
+                types=analysis["types"],
+                active_files=analysis["active_files"],
+                expanded_bytes=analysis["bytes"],
+                format=analysis["format"],
                 fingerprint=analysis["fingerprint"],
             )
-            (args.dest / "Filelist.candidate.txt").write_text("\n".join(names) + "\n", encoding="utf8")
+            candidate = "\n".join(names) + "\n"
+            check_export(report, candidate, secret)
+            (args.dest / "Filelist.candidate.txt").write_text(candidate, encoding="utf8")
     return report
 
 
