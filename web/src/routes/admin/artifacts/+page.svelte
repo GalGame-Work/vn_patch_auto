@@ -21,6 +21,8 @@
   };
   type Manifest = {
     analysis_id: string;
+    format: string;
+    fingerprint: string;
     file_count: number;
     types: Record<string, number>;
     warnings: string[];
@@ -30,6 +32,9 @@
     complete: boolean;
     documents: string[];
     volumes: string[];
+    active_files?: number;
+    encrypted?: boolean;
+    risk_summary?: { nested_archives: number; unresolved: number };
   };
   type Detail = Item & {
     source: string;
@@ -47,6 +52,7 @@
       pe?: object;
       encrypted?: boolean;
       sensitive?: boolean;
+      risks?: string[];
     };
     coverage?: { files: number; required: number; scanned: number; no_detection: number; status: string };
     scan: {
@@ -57,6 +63,8 @@
       attempts?: number;
       evidence?: {
         analysis_date: number;
+        reputation?: number;
+        classification?: { suggested_threat_label?: string };
         stats: Record<string, number>;
         engines: Record<string, { category: string; result?: string; engine_update?: string }>;
       };
@@ -73,6 +81,7 @@
     result?: Partial<Manifest> & { file_name?: string; last_entry?: string };
   };
   type List = { items: Item[]; total: number; scanner: boolean };
+  type NasFile = { root: number; path: string; size_bytes: number };
   type Tree = { folders: Map<string, Tree>; items: Item[] };
   function tree(items: Item[]): Tree {
     const root: Tree = { folders: new Map(), items: [] };
@@ -113,6 +122,15 @@
     unconfigured: '未配置',
     unknown_hash: '无哈希报告',
     authorization_required: '等待授权',
+    active_content: '可执行内容或脚本',
+    disguised_pe: 'PE 文件扩展名不符',
+    self_extracting: '自解压程序',
+    installer: '安装器线索',
+    double_extension: '双重扩展名',
+    unknown_format: '未知格式',
+    quota: '服务配额已满',
+    upload_denied: '未获上传权限',
+    http_error: '服务响应异常',
     polling: '等待报告',
     retry: '等待重试',
     invalidated: '内容变化',
@@ -143,6 +161,9 @@
     root = $state(0);
   let files = $state<FileList>(),
     credential = $state(''),
+    retryCredential = $state(''),
+    nasFilter = $state(''),
+    candidates = $state<NasFile[]>([]),
     reason = $state(''),
     confirm = $state(false);
   let selected = $state<Item[]>([]),
@@ -213,6 +234,7 @@
     detail = undefined;
     query = '';
     credential = '';
+    retryCredential = '';
     reason = '';
     confirm = false;
     active = false;
@@ -221,6 +243,19 @@
   async function create() {
     await focusTask((await post<{ task_id: string }>('artifacts')).task_id);
     notice = '已建立独立调查任务。启动 Agent 前可先离线检查文件。';
+  }
+  async function listNas() {
+    candidates = [];
+    const res = await apiRequest<{
+      ok: boolean;
+      data: { items: NasFile[]; truncated: boolean };
+      error?: { message: string };
+    }>('/api/artifact-nas', { admin: true, query: { q: nasFilter }, timeoutMs: 60000 });
+    if (!res.ok) throw new Error(res.error?.message ?? '无法列出 NAS 文件');
+    candidates = res.data.items;
+    notice = res.data.truncated
+      ? '只列出前 100 个候选，建议缩小范围。'
+      : `已列出 ${candidates.length} 个候选，尚未接收。`;
   }
   function upload(t: string, file: File) {
     transfer = { name: file.name, loaded: 0, size: file.size };
@@ -279,6 +314,7 @@
   }
   async function show(id: string) {
     reason = '';
+    retryCredential = '';
     confirm = false;
     detail = await apiRequest<Detail>('/api/artifacts/' + id, { admin: true, timeoutMs: 300000 });
   }
@@ -291,6 +327,8 @@
     notice = '已记录操作。人工复核无法替代完整检测。';
   }
   async function browse(id = '') {
+    credential = '';
+    retryCredential = '';
     analysis = id;
     offset = 0;
     query = '';
@@ -303,6 +341,7 @@
     await refresh();
   }
   function toggle(o: Item) {
+    credential = '';
     if (selected.some((x) => x.id === o.id)) selected = selected.filter((x) => x.id !== o.id);
     else {
       const index = (x: Item) => (x.volume?.number === 'final' ? Infinity : (x.volume?.number ?? 1));
@@ -367,6 +406,38 @@
         </label>{/if}
       <button class="btn btn-primary" disabled={busy}>开始接收</button>
     </form>
+    {#if source === 'nas'}
+      <details>
+        <summary>按名称查找候选文件（仅列目录，会访问配置的挂载）</summary>
+        <form
+          class="line"
+          onsubmit={(e) => {
+            e.preventDefault();
+            void run(listNas);
+          }}
+        >
+          <label class="grow">文件名包含<input type="search" bind:value={nasFilter} /></label>
+          <button class="btn btn-sm" disabled={busy}>列出候选</button>
+        </form>
+        <div class="jobs">
+          {#each candidates as f}
+            <div class="row">
+              <button
+                class="link grow"
+                disabled={busy}
+                onclick={() => {
+                  root = f.root;
+                  nasPath = f.path;
+                  notice = '已填入路径，确认传输范围后再开始接收。';
+                }}
+              >
+                根 {f.root} · {f.path}
+              </button><span>{bytes(f.size_bytes)}</span>
+            </div>
+          {/each}
+        </div>
+      </details>
+    {/if}
     <p class="muted small">接收会完整复制文件并计算 SHA-256。远程挂载会产生全量传输，请先核对网络成本。</p>
     {#if transfer}<div class="line">
         {transfer.name} · {bytes(transfer.loaded)} / {bytes(transfer.size)}<progress
@@ -544,6 +615,11 @@
       <p>{d.kind} · {bytes(d.size_bytes)} · {time(d.received_at)} · {d.source}</p>
       <code>SHA-256 {d.sha256 ?? '目录无哈希'}</code>
       <div class="line">
+        {#each d.metadata.risks ?? [] as risk}<span class="warn">{label(risk)}</span>{/each}
+        {#if d.metadata.encrypted || d.manifest?.encrypted}<span class="badge">含加密条目</span>{/if}
+        {#if d.metadata.sensitive}<span class="warn">疑似含凭据，已隐藏敏感内容并禁止公开送检。</span>{/if}
+      </div>
+      <div class="line">
         <a href={`/admin/agent/${d.task_id}`}>任务与审计</a>{#if d.parent_id}<button
             class="link"
             onclick={() => run(() => show(d.parent_id!))}
@@ -555,12 +631,60 @@
           </button>{/if}
       </div>
       {#if d.manifest}{const m = $derived(d.manifest)}
+        <div class="line">
+          <b>{m.format}</b>
+          {#each m.volumes as id, i}<button
+              class="link"
+              disabled={busy || d.id === id}
+              onclick={() => run(() => show(id))}
+            >
+              原件 {i + 1} · {id.slice(0, 8)}
+            </button>{/each}
+        </div>
         <p>
           原件 {m.volumes.length} 份 · 内部 {m.file_count} 个文件 · 列目录 {m.listed ? '是' : '否'} · 可读取 {m.readable
             ? '是'
             : '否'} · 完整性 {m.integrity ? '通过' : '未通过'} · 分析 {m.complete ? '完整' : '不完整'}
         </p>
         {#each m.warnings as warning}<p class="warn">{warning}</p>{/each}
+        {#if m.file_count}<code>内容指纹 {m.fingerprint}</code>{/if}
+        {#if m.risk_summary}
+          <p>
+            程序与脚本 {m.active_files ?? 0} 个 · 嵌套归档 {m.risk_summary.nested_archives} 个 · 待核查 {m
+              .risk_summary.unresolved} 项
+          </p>
+        {/if}
+        {#if !m.complete}
+          <form
+            class="line"
+            aria-label="补充凭据后重新分析"
+            onsubmit={(e) => {
+              e.preventDefault();
+              void run(async () => {
+                const sent = post('artifact-jobs', {
+                  task_id: d.task_id,
+                  operation: 'inspect',
+                  ids: m.volumes,
+                  credential: retryCredential,
+                });
+                retryCredential = '';
+                await sent;
+                detail = undefined;
+                await refresh();
+              });
+            }}
+          >
+            <label class="grow">
+              补充凭据<input
+                class="token-input"
+                type="password"
+                bind:value={retryCredential}
+                autocomplete="off"
+              />
+            </label>
+            <button class="btn btn-sm" disabled={busy}>重新分析整组</button>
+          </form>
+        {/if}
         <div class="line">
           {#each Object.entries(m.types) as [k, n]}<span class="badge">{k} × {n}</span>{/each}
         </div>
@@ -581,6 +705,7 @@
         <pre>{t.preview}</pre>{/if}
       {#if d.sha256}
         <h3>VirusTotal · {label(d.scan_status)}</h3>
+        {#if d.scan.error}<p class="warn">{label(d.scan.error)} · 已尝试 {d.scan.attempts ?? 0} 次</p>{/if}
         {#if d.coverage}<p>
             整组报告 {d.coverage.scanned} / {d.coverage.files} · 重点文件未检出 {d.coverage.no_detection} / {d
               .coverage.required}
@@ -590,6 +715,9 @@
         </p>
         {#if d.scan.evidence}{const ev = $derived(d.scan.evidence)}
           <p>分析时间 {time(ev.analysis_date)} {d.scan.expires ? ` · 到期 ${time(d.scan.expires)}` : ''}</p>
+          {#if ev.reputation != null}<p>
+              社区信誉 {ev.reputation} · 威胁标签 {ev.classification?.suggested_threat_label ?? '无'}
+            </p>{/if}
           <div class="line">
             {#each Object.entries(ev.stats) as [key, n]}<span class="badge">{key} {n}</span>{/each}
           </div>
