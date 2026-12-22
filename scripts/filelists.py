@@ -3,6 +3,7 @@
 """清单批量导入客户端和独立的固定快照验收程序。仅使用 Python 标准库。"""
 import argparse
 import collections
+from contextlib import contextmanager
 import csv
 import json
 import os
@@ -74,6 +75,34 @@ def snapshot(directory, local):
                    content=git('show', SNAPSHOT + ':' + path).decode())
 
 
+@contextmanager
+def isolated_server(directory, binary):
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+    token = secrets.token_hex(32)
+    db = directory / 'verify.db'
+    origin = f'http://127.0.0.1:{port}'
+    env = dict(HOST='127.0.0.1', PORT=str(port), ADMIN_TOKEN=token, DATABASE_URL='sqlite:' + str(db), RUST_LOG='error')
+    server = subprocess.Popen([binary.resolve()], cwd=directory, env=env)
+    try:
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                with urllib.request.urlopen(origin + '/api/health', timeout=2) as response:
+                    if json.load(response)['service'] != 'vn_patch_auto':
+                        raise RuntimeError('隔离服务就绪检查失败，端口返回了其他服务')
+                    break
+            except OSError:
+                if server.poll() is not None or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)  # 仅等待隔离 HTTP 服务就绪
+        yield origin, token, db
+    finally:
+        server.terminate()
+        server.wait(timeout=10)
+
+
 def verify(directory, args):
     if not __debug__:
         raise RuntimeError('验收依赖断言，请关闭 Python 优化模式')
@@ -83,25 +112,7 @@ def verify(directory, args):
     lines = [line for item in inputs for line in item['content'].splitlines() if line.strip()]
     names = [re.split(r'[/\\]', line)[-1] for line in lines if line.lower().endswith(('.rar', '.zip', '.7z'))]
     unique = set(names)
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
-        port = sock.getsockname()[1]
-    token = secrets.token_hex(32)
-    db = directory / 'verify.db'
-    origin = f'http://127.0.0.1:{port}'
-    env = dict(HOST='127.0.0.1', PORT=str(port), ADMIN_TOKEN=token, DATABASE_URL='sqlite:' + str(db), RUST_LOG='error')
-    server = subprocess.Popen([args.binary.resolve()], cwd=directory, env=env)
-    try:
-        deadline = time.monotonic() + 30
-        while True:
-            try:
-                with urllib.request.urlopen(origin + '/api/health', timeout=2) as response:
-                    if json.load(response)['service'] == 'vn_patch_auto':
-                        break
-            except OSError:
-                if server.poll() is not None or time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.05)  # 仅等待隔离 HTTP 服务就绪
+    with isolated_server(directory, args.binary) as (origin, token, db):
         with sqlite3.connect(db) as conn:
             def counts():
                 return {name: conn.execute(f'SELECT count(*) FROM {name}').fetchone()[0] for name in
@@ -163,9 +174,6 @@ def verify(directory, args):
             assert conn.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
             print('快照', SNAPSHOT, '首次导入', after, '重导新增', repeat['inserted'])
             export(first, args.issues)
-    finally:
-        server.terminate()
-        server.wait(timeout=10)
 
 
 def main():
