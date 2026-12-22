@@ -7,7 +7,7 @@
 ## 开发环境
 
 - Rust stable 和 Cargo
-- Node.js 22 与 npm
+- Node.js 22.17+ 与 npm
 - Docker Compose 或 Podman Compose（仅容器验证需要）
 
 首次开发前，在项目根目录运行 `cargo test --workspace`；在 `web/` 运行 `npm ci`。
