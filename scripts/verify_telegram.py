@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import sqlite3
 import tempfile
+import unicodedata
 import urllib.parse
 import urllib.request
 
@@ -94,42 +95,72 @@ def verify(args, directory, export):
     report(args.output, results, original, inputs)
 
 
+def fold_width(text):
+    # 依 Unicode 分解标记独立复核，不对整段文字做 NFKC，避免把 ① 和 1 当作同一个编号。
+    return unicodedata.normalize('NFC', ''.join(
+        unicodedata.normalize('NFKC', ch) if unicodedata.decomposition(ch).startswith(('<wide>', '<narrow>')) else ch
+        for ch in text))
+
+
 def report(output, results, original, inputs):
-    # 与 Rust 匹配器独立的对照口径。仅比较原始首行和清单纯文件名去掉容器与卷号后的文本。
+    # 逐字命中与仅统一全半角后命中分开验证，不改动原始首行或来源路径。
     stems = defaultdict(list)
+    folded_stems = defaultdict(list)
+    work_ids = set()
+    suffix = re.compile(r'(?i)(?:\.part[0-9]+)?\.(?:rar|zip|7z)$')
+    work_field = re.compile(r'(?i)\[(v[0-9]+(?:\s*[&,+、]\s*v[0-9]+)*)\]')
+
+    def ids(text):
+        return {v for field in work_field.findall(text.lower()) for v in re.findall(r'v[0-9]+', field)}
+
     for item in inputs:
         for n, line in enumerate(item['content'].splitlines(), 1):
             name = re.split(r'[/\\]', line)[-1]
-            stem = re.sub(r'(?i)(?:\.part\d+)?\.(?:rar|zip|7z)$', '', name)
+            stem = suffix.sub('', name)
             if stem != name:
                 stems[stem].append((item['source'], n))
+            folded = fold_width(name)
+            if suffix.search(folded):
+                folded_stems[suffix.sub('', folded)].append((item['source'], n))
+                work_ids.update(ids(folded))
     totals = defaultdict(Counter)
     labels = {'clear': '明确匹配', 'candidate': '候选匹配', 'unmatched': '无法匹配'}
     output.mkdir(parents=True, exist_ok=True)
     with (output / 'matches.jsonl').open('w', encoding='utf-8') as raw, \
          (output / 'matches.tsv').open('w', encoding='utf-8', newline='') as table, \
+         (output / 'width.tsv').open('w', encoding='utf-8', newline='') as width, \
          (output / 'review.tsv').open('w', encoding='utf-8', newline='') as review:
         writer = csv.writer(table, delimiter='\t', lineterminator='\n')
         pending = csv.writer(review, delimiter='\t', lineterminator='\n')
+        width_only = csv.writer(width, delimiter='\t', lineterminator='\n')
         header = ['原帖', '原始日期', '附件名', '正文首行', '状态', '候选数', '首选来源', '行号', '首选文件名', '依据', '首行精确命中行数']
         writer.writerow(header)
         pending.writerow(header)
+        width_only.writerow([*header, '首行统一全半角后命中行数'])
         for item in results:
             message = original[item['external_id']]
             filename = message.get('file_name') or ''
+            folded_filename = fold_width(filename)
             first = item['text'].partition('\n')[0].rstrip('\r')
             refs = stems.get(first, [])
+            width_refs = folded_stems.get(fold_width(first), [])
             analysis = item['analysis']
             status = analysis['status']
             top = next(iter(analysis['candidates']), {})
             totals['全部'][status] += 1
-            archive = re.search(r'(?i)\.(rar|zip|7z)$', filename)
-            if filename.lower().endswith('.torrent'):
+            archive = suffix.search(folded_filename)
+            if folded_filename.lower().endswith('.torrent'):
                 totals['种子分发'][status] += 1
             else:
                 totals['压缩附件' if archive else '其他消息'][status] += 1
-            if re.search(r'(?i)[._]part\d+\.(rar|zip|7z)$', filename):
+            if re.search(r'(?i)[._]part[0-9]+\.(rar|zip|7z)$', folded_filename):
                 totals['分卷附件'][status] += 1
+            if archive and status == 'unmatched':
+                message_ids = ids(fold_width(item['text']))
+                reason = '编号有交集' if message_ids & work_ids else '编号无交集'
+                if not message_ids:
+                    reason = '无方括号编号'
+                totals['未匹配压缩附件统一全半角后'][reason] += 1
             if '转载' in item['text']:
                 totals['正文含“转载”'][status] += 1
             totals['首行精确命中 ' + ('多行' if len(refs) > 1 else str(len(refs)))][status] += 1
@@ -139,6 +170,10 @@ def report(output, results, original, inputs):
             row = [item['url'], item['date'], filename, first, labels[status], analysis['total'],
                    top.get('source'), top.get('line_no'), top.get('file_name'), analysis.get('note') or '、'.join(top.get('reasons', [])), len(refs)]
             writer.writerow(row)
+            if not refs and width_refs:
+                assert (top.get('source'), top.get('line_no')) in width_refs, item['url']
+                totals['仅统一全半角后首行命中 ' + ('唯一行' if len(width_refs) == 1 else '多行')][status] += 1
+                width_only.writerow([*row, len(width_refs)])
             if status == 'candidate' or (status == 'unmatched' and archive):
                 pending.writerow(row)
             print(json.dumps(item, ensure_ascii=False), file=raw)
