@@ -39,18 +39,26 @@
 
 `POST /api/import/telegram` 请求形如 `{"channel":"@example","export":{"messages":[{"id":1,"text":"【甲组】作品 https://vndb.org/v12"}]}}`。公开用户名长度 5 至 32，仅字母、数字、下划线。一次最多 5000 条。服务消息、无有效正整数编号、原始 JSON 未变化的消息计入 `skipped`，新增或变更计入 `imported`，`published_to_channel` 恒为 `false`。纯文本、富文本、实体链接、原始导出及日期保留在本地。没有日期时留空。修改链接但不改正文也会生成新历史版本。
 
-`GET /api/history/telegram?q=作品&offset=0&limit=10` 返回最新消息，最多每页 30 条。`id` 是本地历史版本编号，`external_id` 是频道消息号。`analysis.status` 分 `clear`、`candidate`、`unmatched`。`analysis.total` 为候选总数，`candidates` 展示前 20 个及分数、依据、清单记录编号与来源。两种导入顺序均可，读取时按当前清单重新计算。
+`GET /api/history/telegram?q=作品&offset=0&limit=10` 按正文、原帖 URL 或附件名检索各帖的最新版本，最多每页 30 条。`id` 是本地历史版本编号，`external_id` 是频道消息号。原帖附件名 `attachment_name` 和回复目标 `reply_to_message_id` 均可为空，`file_name` 是人工关联的清单记录名。`analysis.status` 分 `clear`、`candidate`、`unmatched`。`analysis.total` 为候选总数，`candidates` 展示前 20 个及分数、依据、清单记录编号与来源。两种导入顺序均可，读取时按当前清单重新计算。
 
 | 依据 | 分值 |
 | --- | ---: |
-| 完整文件名 | 10 |
+| 原帖附件名或独占一行的文件名与清单全名相同 | 10 |
+| 清单去掉卷号和扩展名后，与首条归档标题 / 后续归档标题逐字相同 | 12 / 6 |
 | VNDB 编号 | 6 |
 | 已审核作品的相同来源 URL | 5 |
 | 正题 / 同 ID 的其他标题或别名 | 4 / 3 |
 | 署名、版本、平台、消息日期与汉化日 | 3、2、1、2 |
-| 检测到编号、署名或版本冲突 | −6 |
+| 标题中的发售日、汉化日、语言一致 | 2、3、1 |
+| 附件名中的标题相符、卷号相同 | 2、4 |
+| 作品或补丁字段冲突、附件标题或卷号待核对 | −6、−4 |
+| 正文嵌入文件名、多条归档标题或通知 | 0，只保留线索 |
 
-至少有文件名、作品编号、标题、别名或已知来源链接才召回。明确匹配要求无已识别冲突，且命中完整文件名，或同时满足编号或来源、署名、以及版本/标题/别名/日期中的一项。若存在次名还要求领先至少 2 分。缺少独立来源链接证据时不加分。评分仅解释检索排序，不构成审核、库存或发布结论。
+归档标题按清单字段解析，保留原文斜线。遇到结构化标题时，按对应的 VNDB 编号找候选，逐项核对标题、署名、版本、平台、语言、日期及附加字段。正文中的旧版说明不会填入 `NO DATA`。自由文本可通过标题、别名、附件、明确编号或已审来源召回。短英文名须在首行单独成词。带卷号附件可按标题和卷号检索。仅附件名近似、多个归档标题、删除通知或正文嵌入的文件名都不足以判定明确匹配。回复关系只作线索。
+
+`.torrent` 附件没有结构化归档标题和独立 VNDB 编号时，只保留分发说明。此时 `analysis.status` 为 `unmatched`，`total` 为 0，`analysis.note` 说明原因。种子消息即使含独立作品编号也最多生成候选。合集分发与单个补丁发布分开核对。
+
+明确匹配要求无已识别冲突，且命中带有作品编号的完整文件名，或同时满足编号或来源、署名、以及版本/标题/别名/日期中的一项。若存在次名还要求领先至少 2 分。缺少独立来源链接证据时不加分。评分仅解释检索排序，不构成审核、库存或发布结论。
 
 `POST /api/history/telegram` 提交人工决定。例如以下请求将一条消息关联到清单记录 42。
 
@@ -66,5 +74,5 @@
 - `POST /api/tasks` 可指定 `runtime` 与 `model`。显式模型优先，再选择相应运行时的配置。任务锚定证据修订。同参数、同修订重复请求复用任务，重新运行用 `POST /api/tasks/{id}/rerun`。
 - `plan.submit` 在事务内保存方案、文件实测信息、修订、审核单和成功调用。Runtime 收尾后任务进入 `waiting_review`。`GET /api/reviews?state=pending` 仅列出此类任务。运行中、暂停、取消、过时或已处理的审核请求被拒绝。已提交方案遇到收尾错误仍交人工，见事件和任务错误。
 - `POST /api/reviews/{id}/approve` 或 `reject` 可带 `corrections`、`instructions`、`reviewer`。批准时复核新方案的归档哈希，同事务保存实体、审核结论与预览。`POST /api/publications/{id}/publish` 单独发送。`POST /api/publish/{id}` 旧入口只能使用已审核版本现有预览。Agent 没有审批或发送工具。
-- Native 与 OpenCode 通过同一权限网关使用 `history.search`，参数 `q`、`vndb_id`、`version`、`limit`、`offset`，默认 5 条，上限 10 条。返回清单引用和警告。`telegram.search` 返回消息证据、原始日期、采集时间与链接。历史引用不能冒充 `plan.submit` 的来源证据 ID。
+- Native 与 OpenCode 通过同一权限网关使用 `history.search`，参数 `q`、`vndb_id`、`version`、`limit`、`offset`，默认 5 条，上限 10 条。返回清单引用和警告。`telegram.search` 支持按标题、正文和附件名检索，返回消息证据、原始日期、采集时间、链接、附件名与回复编号。历史引用不能冒充 `plan.submit` 的来源证据 ID。
 - OpenCode 回调 `POST /api/mcp/{task_id}`，使用独立 Bearer `AGENT_MCP_TOKEN`。适配器在注册 MCP 时附带 `X-Run-Id`。每次领取生成新的运行标识，过期运行不能调用工具。`agent.finish` 是 Native 循环的结束指令，不计为业务工具调用。

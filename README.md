@@ -193,6 +193,7 @@ BACKEND_ORIGIN=http://127.0.0.1:8080 npm run dev -- --host 0.0.0.0
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+python3 -m unittest discover -s scripts
 cd web && npm ci && npm run check && npm run build
 ```
 
@@ -209,6 +210,17 @@ python3 scripts/filelists.py --verify --issues /tmp/phase1-issues.jsonl
 python3 scripts/filelists.py /path/to/vn_patch --issues /tmp/preview.jsonl
 python3 scripts/filelists.py /path/to/vn_patch --apply
 ```
+
+### Telegram Desktop 历史
+
+在 `/admin/import` 填写公开用户名并选择单频道 `result.json`。如果导出为 `messages.html`、`messages2.html` 等分页，用第一条命令转换整个目录。转换器只读取本地 HTML，不运行脚本，不下载附件，不覆盖已有输出。第二条命令可直接读取 HTML 目录或 JSON，在临时空库与固定清单交叉验收，不写入日常服务。
+
+```sh
+python3 scripts/telegram_html.py /path/to/ChatExport --output target/telegram/result.json
+python3 scripts/verify_telegram.py /path/to/ChatExport --channel @vn_patch --output target/telegram
+```
+
+验收目录会生成按原帖列出的 `matches.tsv`、含正文和候选依据的 `matches.jsonl` 以及需要核对的 `review.tsv`。本次 [真实频道验收](docs/PHASE1_REPORT.md) 覆盖 2,204 条普通消息，[待核对表](docs/TELEGRAM_REVIEW.tsv) 包含 203 条候选和 48 条未命中的压缩附件消息。归档合集通过种子分发，七条种子消息单列统计。清单行和频道消息都不能证明文件仍在库、内容相同或可以发布。
 
 集成测试覆盖两个不同输入走不同工具路径：合法补丁进入 `archive.inspect -> plan.submit -> agent.finish` 并等待人工审核；体验版走 `patch.classify -> agent.finish blocked`，任务失败且不产生审核单。审核通过后验证归档持久化、纠正字段、发布预览与未配置 Telegram 时的显式失败。
 

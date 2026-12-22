@@ -16,6 +16,7 @@ curl --fail http://127.0.0.1:8080/api/health
 ```
 
 4. 访问 `/admin/history`，保存管理员令牌，刷新并预览清单。核对来源后确认导入。频道历史在 `/admin/import` 单独导入。反向代理需允许对应请求体，Rust 上限 50 MiB。目录导入由客户端读取 `Filelist.txt`，无需挂载历史仓库到服务。
+5. 频道导入每次最多 5000 条，工作台文件上限 45 MiB。若 Telegram Desktop 导出为 HTML，在本机按 [转换步骤](../README.md#telegram-desktop-历史) 读取完整分页，再上传生成的 JSON。保留导出原件，不在生产数据库做修订演练。`scripts/verify_telegram.py` 在临时目录启动独立后端，退出时清理该库，只留下指定目录内的查验结果。
 
 ## 升级前后
 
