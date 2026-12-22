@@ -140,6 +140,7 @@ impl AgentRuntime for NativeRuntime {
         let gateway = ToolGateway {
             state: ctx.state,
             task_id: ctx.task_id,
+            run_id: ctx.run_id,
             profile: ctx.profile.clone(),
             cancel: Some(&ctx.cancel),
         };
@@ -190,8 +191,7 @@ impl AgentRuntime for NativeRuntime {
             let reply = complete(&ctx, &messages, &tools).await?;
             step += 1;
             usage.merge(&reply.usage);
-            usage.model_calls += 1;
-            journal::set_step(&ctx.state.db, ctx.task_id, step as i64)
+            journal::set_step(&ctx.state.db, ctx.task_id, ctx.run_id, step as i64)
                 .await
                 .map_err(|_| RuntimeError::new("db_error", "写入任务步骤失败"))?;
             let calls_json = reply
@@ -410,11 +410,13 @@ fn compact_tool_result(value: &Value, limit: usize) -> String {
 }
 
 async fn check_control(ctx: &AgentContext<'_>) -> Result<(), RuntimeError> {
-    let state: Option<String> = sqlx::query_scalar("SELECT state FROM agent_tasks WHERE id=?")
-        .bind(ctx.task_id)
-        .fetch_optional(&ctx.state.db)
-        .await
-        .map_err(|_| RuntimeError::new("db_error", "读取任务状态失败"))?;
+    let state: Option<String> =
+        sqlx::query_scalar("SELECT state FROM agent_tasks WHERE id=? AND run_id=?")
+            .bind(ctx.task_id)
+            .bind(ctx.run_id)
+            .fetch_optional(&ctx.state.db)
+            .await
+            .map_err(|_| RuntimeError::new("db_error", "读取任务状态失败"))?;
     match state.as_deref() {
         Some("paused") => Err(RuntimeError::new("paused", "任务已暂停")),
         Some("cancelled") => Err(RuntimeError::new("cancelled", "任务已取消")),

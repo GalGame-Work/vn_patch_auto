@@ -216,6 +216,13 @@ impl TaskManager {
         flag
     }
 
+    pub fn flag(&self, run_id: &str) -> Option<Arc<AtomicBool>> {
+        self.cancels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(run_id)
+            .cloned()
+    }
     pub fn finish(&self, task_id: &str) {
         self.cancels
             .lock()
@@ -279,7 +286,7 @@ pub mod test_support {
         let dir = tempfile::tempdir().expect("创建临时目录失败");
         let database_url = format!("sqlite:{}/test.db", dir.path().display());
         let pool = SqlitePoolOptions::new()
-            .max_connections(1)
+            .max_connections(8)
             .connect_with(sqlite_options(&database_url).expect("数据库配置失败"))
             .await
             .expect("连接测试数据库失败");

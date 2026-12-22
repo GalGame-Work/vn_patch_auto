@@ -28,6 +28,7 @@ const MAX_TASKS_PER_POLL: usize = 20;
 pub struct Ingested {
     pub id: String,
     pub inserted: bool,
+    pub revision: i64,
     pub duplicate_of: Option<String>,
 }
 
@@ -70,11 +71,16 @@ pub async fn ensure_source(
     if name.is_empty() || name.chars().count() > 120 || config.to_string().len() > 8_192 {
         return Err("数据源名称或配置长度无效".into());
     }
+    let mut tx = state
+        .db
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(db_error)?;
     if let Some(existing) =
         sqlx::query_scalar::<_, String>("SELECT id FROM sources WHERE name=? AND kind=? LIMIT 1")
             .bind(name)
             .bind(kind)
-            .fetch_optional(&state.db)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(|_| "查询数据源失败".to_owned())?
     {
@@ -89,9 +95,10 @@ pub async fn ensure_source(
         .bind(kind)
         .bind(config.to_string())
         .bind(if enabled { 1_i64 } else { 0_i64 })
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await
         .map_err(|_| "保存数据源失败".to_owned())?;
+    tx.commit().await.map_err(db_error)?;
     Ok(id)
 }
 
@@ -148,6 +155,29 @@ pub async fn ingest_evidence(
     title: &str,
     content: &str,
 ) -> Result<Ingested, String> {
+    let mut tx = state
+        .db
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(db_error)?;
+    let result = ingest_tx(&mut tx, source_id, external_id, url, title, content).await?;
+    tx.commit().await.map_err(db_error)?;
+    Ok(result)
+}
+
+fn db_error(error: sqlx::Error) -> String {
+    tracing::error!(%error,"证据或任务事务失败");
+    "证据或任务事务失败".into()
+}
+
+pub async fn ingest_tx(
+    tx: &mut sqlx::SqliteConnection,
+    source_id: &str,
+    external_id: &str,
+    url: &str,
+    title: &str,
+    content: &str,
+) -> Result<Ingested, String> {
     validate_public_link(url)?;
     let title = title.trim();
     if title.is_empty() || title.chars().count() > MAX_TITLE || content.len() > MAX_BODY {
@@ -158,95 +188,37 @@ pub async fn ingest_evidence(
     }
     let hash = content_hash(title, content);
 
-    if let Some(row) = sqlx::query(
-        "SELECT id,content_hash,revision FROM evidence WHERE source_id=? AND external_id=?",
-    )
-    .bind(source_id)
-    .bind(external_id)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|_| "检查重复来源记录失败".to_owned())?
-    {
+    let prior=sqlx::query("SELECT id,content_hash,revision,url,duplicate_of FROM evidence WHERE source_id=? AND external_id=?").bind(source_id).bind(external_id).fetch_optional(&mut *tx).await.map_err(db_error)?;
+    let (id, revision) = if let Some(row) = prior {
+        let revision: i64 = row.get("revision");
         let id: String = row.get("id");
-        let old_hash: String = row.get("content_hash");
-        if old_hash == hash {
+        if row.get::<&str, _>("content_hash") == hash && row.get::<&str, _>("url") == url {
             return Ok(Ingested {
                 id,
+                revision,
                 inserted: false,
-                duplicate_of: None,
+                duplicate_of: row.get("duplicate_of"),
             });
         }
-        let revision: i64 = row.get::<i64, _>("revision") + 1;
-        sqlx::query(
-            "UPDATE evidence SET url=?,title=?,content=?,content_hash=?,revision=?,fetched_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",
-        )
-        .bind(url)
-        .bind(title)
-        .bind(content)
-        .bind(&hash)
-        .bind(revision)
-        .bind(&id)
-        .execute(&state.db)
-        .await
-        .map_err(|_| "更新来源记录失败".to_owned())?;
-        sqlx::query(
-            "INSERT INTO evidence_revisions(id,evidence_id,revision,title,content,content_hash) VALUES (?,?,?,?,?,?)",
-        )
-        .bind(Uuid::new_v4().to_string())
-        .bind(&id)
-        .bind(revision)
-        .bind(title)
-        .bind(content)
-        .bind(&hash)
-        .execute(&state.db)
-        .await
-        .map_err(|_| "保存证据修订失败".to_owned())?;
-        return Ok(Ingested {
-            id,
-            inserted: false,
-            duplicate_of: None,
-        });
-    }
-
+        (id, revision + 1)
+    } else {
+        (Uuid::new_v4().to_string(), 1)
+    };
     let duplicate_of: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM evidence WHERE content_hash=? OR url=? ORDER BY fetched_at LIMIT 1",
-    )
-    .bind(&hash)
-    .bind(url)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|_| "检查重复内容失败".to_owned())?;
-
-    let id = Uuid::new_v4().to_string();
-    sqlx::query(
-        "INSERT INTO evidence(id,source_id,external_id,url,title,content,content_hash,duplicate_of)
-         VALUES (?,?,?,?,?,?,?,?)",
+        "SELECT id FROM evidence WHERE id<>? AND content_hash=? ORDER BY fetched_at,id LIMIT 1",
     )
     .bind(&id)
-    .bind(source_id)
-    .bind(external_id)
-    .bind(url)
-    .bind(title)
-    .bind(content)
     .bind(&hash)
-    .bind(&duplicate_of)
-    .execute(&state.db)
+    .fetch_optional(&mut *tx)
     .await
-    .map_err(|_| "保存来源记录失败".to_owned())?;
-    sqlx::query(
-        "INSERT INTO evidence_revisions(id,evidence_id,revision,title,content,content_hash) VALUES (?,?,1,?,?,?)",
-    )
-    .bind(Uuid::new_v4().to_string())
-    .bind(&id)
-    .bind(title)
-    .bind(content)
-    .bind(&hash)
-    .execute(&state.db)
-    .await
-    .map_err(|_| "保存证据初版失败".to_owned())?;
-
+    .map_err(db_error)?;
+    sqlx::query("INSERT INTO evidence(id,source_id,external_id,url,title,content,content_hash,duplicate_of,revision) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET url=excluded.url,title=excluded.title,content=excluded.content,content_hash=excluded.content_hash,duplicate_of=excluded.duplicate_of,revision=excluded.revision,fetched_at=excluded.fetched_at")
+        .bind(&id).bind(source_id).bind(external_id).bind(url).bind(title).bind(content).bind(&hash).bind(&duplicate_of).bind(revision).execute(&mut *tx).await.map_err(db_error)?;
+    sqlx::query("INSERT INTO evidence_revisions(id,evidence_id,revision,title,content,content_hash,url) VALUES (?,?,?,?,?,?,?)")
+        .bind(Uuid::new_v4().to_string()).bind(&id).bind(revision).bind(title).bind(content).bind(hash).bind(url).execute(&mut *tx).await.map_err(db_error)?;
     Ok(Ingested {
         id,
+        revision,
         inserted: true,
         duplicate_of,
     })
@@ -259,6 +231,39 @@ pub async fn insert_task(
     goal: &str,
     trigger: &str,
     input: Value,
+    instructions: &str,
+    runtime: Option<&str>,
+    model: Option<&str>,
+) -> Result<String, String> {
+    let mut tx = state
+        .db
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(db_error)?;
+    let id = insert_task_tx(
+        state,
+        &mut tx,
+        kind,
+        goal,
+        trigger,
+        input,
+        instructions,
+        runtime,
+        model,
+    )
+    .await?;
+    tx.commit().await.map_err(db_error)?;
+    Ok(id)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_task_tx(
+    state: &AppState,
+    tx: &mut sqlx::SqliteConnection,
+    kind: &str,
+    goal: &str,
+    trigger: &str,
+    mut input: Value,
     instructions: &str,
     runtime: Option<&str>,
     model: Option<&str>,
@@ -289,10 +294,39 @@ pub async fn insert_task(
         "schedule" | "event" | "submission" | "resume" => trigger,
         _ => "manual",
     };
+    if let Some(id) = input["evidence_id"].as_str() {
+        let revision: i64 = sqlx::query_scalar("SELECT revision FROM evidence WHERE id=?")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        input["revision"] = json!(revision);
+    }
+    let key = crate::tools::sha256_hex(
+        json!([
+            kind,
+            goal,
+            trigger,
+            input,
+            instructions.trim(),
+            runtime,
+            model
+        ])
+        .to_string()
+        .as_bytes(),
+    );
+    if let Some(id) = sqlx::query_scalar("SELECT id FROM agent_tasks WHERE dedup_key=?")
+        .bind(&key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_error)?
+    {
+        return Ok(id);
+    }
     let id = Uuid::new_v4().to_string();
     sqlx::query(
-        "INSERT INTO agent_tasks(id,kind,goal,trigger,state,runtime,model,input_json,instructions)
-         VALUES (?,?,?,?,'queued',?,?,?,?)",
+        "INSERT INTO agent_tasks(id,kind,goal,trigger,state,runtime,model,input_json,instructions,dedup_key)
+         VALUES (?,?,?,?,'queued',?,?,?,?,?)",
     )
     .bind(&id)
     .bind(kind)
@@ -301,17 +335,18 @@ pub async fn insert_task(
     .bind(&runtime)
     .bind(model.map(str::trim).filter(|value| !value.is_empty()))
     .bind(input.to_string())
-    .bind(instructions.trim())
-    .execute(&state.db)
+    .bind(instructions.trim()).bind(key)
+    .execute(&mut *tx)
     .await
     .map_err(|_| "创建任务失败".to_owned())?;
-    let _ = crate::agent::journal::append_event(
-        &state.db,
+    crate::agent::journal::append_event(
+        &mut *tx,
         &id,
         "task",
         &json!({"event":"created","kind":kind,"trigger":trigger,"runtime":runtime}),
     )
-    .await;
+    .await
+    .map_err(db_error)?;
     Ok(id)
 }
 
@@ -383,7 +418,12 @@ pub async fn create_task(state: &AppState, input: CreateTaskInput) -> Result<Cre
         if let Some(map) = payload.as_object_mut() {
             if let Some(context) = input.context.as_object() {
                 for (key, value) in context {
-                    map.insert(key.clone(), value.clone());
+                    if !matches!(
+                        key.as_str(),
+                        "revision" | "source_id" | "evidence_id" | "url" | "title"
+                    ) {
+                        map.insert(key.clone(), value.clone());
+                    }
                 }
             }
         }
@@ -441,8 +481,13 @@ pub async fn process_submission(state: &AppState, input: SubmissionInput) -> Res
         false,
     )
     .await?;
-    let ingested = ingest_evidence(
-        state,
+    let mut tx = state
+        .db
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(db_error)?;
+    let ingested = ingest_tx(
+        &mut tx,
         &source_id,
         &format!("submission:{}", url.as_str()),
         url.as_str(),
@@ -458,8 +503,9 @@ pub async fn process_submission(state: &AppState, input: SubmissionInput) -> Res
             "evidence_id": ingested.id,
         }));
     }
-    let task_id = insert_task(
+    let task_id = insert_task_tx(
         state,
+        &mut tx,
         "ingest_source",
         &format!("处理社区投稿：{title}"),
         "submission",
@@ -469,6 +515,7 @@ pub async fn process_submission(state: &AppState, input: SubmissionInput) -> Res
         None,
     )
     .await?;
+    tx.commit().await.map_err(db_error)?;
     engine::spawn(state.clone(), task_id.clone());
     Ok(json!({
         "accepted": true,
@@ -541,8 +588,13 @@ async fn process_source_item(
     source: &SourceRow,
     item: IncomingItem,
 ) -> Result<bool, String> {
-    let ingested = ingest_evidence(
-        state,
+    let mut tx = state
+        .db
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(db_error)?;
+    let ingested = ingest_tx(
+        &mut tx,
         &source.id,
         &item.external_id,
         &item.url,
@@ -550,21 +602,13 @@ async fn process_source_item(
         &item.content,
     )
     .await?;
-    if !ingested.inserted || ingested.duplicate_of.is_some() {
+    if !ingested.inserted || (ingested.revision == 1 && ingested.duplicate_of.is_some()) {
+        tx.commit().await.map_err(db_error)?;
         return Ok(false);
     }
-    let existing: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM agent_tasks WHERE json_extract(input_json,'$.evidence_id')=? AND state IN ('queued','running','waiting_review','paused') LIMIT 1",
-    )
-    .bind(&ingested.id)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|_| "检查重复任务失败".to_owned())?;
-    if existing.is_some() {
-        return Ok(false);
-    }
-    let task_id = insert_task(
+    let task_id = insert_task_tx(
         state,
+        &mut tx,
         "ingest_source",
         &format!("处理来自数据源的新来源记录：{}", item.title.trim()),
         "schedule",
@@ -579,6 +623,7 @@ async fn process_source_item(
         None,
     )
     .await?;
+    tx.commit().await.map_err(db_error)?;
     engine::spawn(state.clone(), task_id);
     Ok(true)
 }
@@ -602,6 +647,54 @@ async fn fetch_with_retries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn concurrent_poll_queues_each_revision_once() {
+        let env = crate::state::test_support::env(None).await;
+        let state = &env.state;
+        let id = ensure_source(state, None, "feed", "rss", &json!({}), true)
+            .await
+            .unwrap();
+        let source = SourceRow {
+            id,
+            kind: "rss".into(),
+            config: json!({}),
+        };
+        for text in ["初版", "修订"] {
+            let item = IncomingItem {
+                external_id: "one".into(),
+                url: "https://example.org/p".into(),
+                title: "补丁".into(),
+                content: text.into(),
+            };
+            let (a, b) = tokio::join!(
+                process_source_item(state, &source, item.clone()),
+                process_source_item(state, &source, item)
+            );
+            assert_ne!(a.unwrap(), b.unwrap());
+        }
+        let tasks = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM agent_tasks ORDER BY json_extract(input_json,'$.revision')",
+        )
+        .fetch_all(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(tasks.len(), 2);
+        for (id, text) in tasks.iter().zip(["初版", "修订"]) {
+            assert!(crate::agent::prompt::build(state, id)
+                .await
+                .unwrap()
+                .user
+                .contains(text));
+        }
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM evidence_revisions")
+                .fetch_one(&state.db)
+                .await
+                .unwrap(),
+            2
+        );
+    }
 
     #[test]
     fn public_links_reject_private_hosts() {

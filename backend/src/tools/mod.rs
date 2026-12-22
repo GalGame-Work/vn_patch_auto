@@ -593,7 +593,7 @@ fn name_risk(name: &str) -> Option<Risk> {
 
 /// 可以安全缓存的幂等工具。其余工具每次都重新执行，以反映最新世界状态。
 pub fn is_idempotent(name: &str) -> bool {
-    matches!(name, "plan.submit" | "artifact.download")
+    matches!(name, "artifact.download")
 }
 
 pub fn canonical_json(value: &Value) -> String {
@@ -641,6 +641,7 @@ pub fn idempotency_key(task_id: &str, name: &str, args: &Value) -> String {
 pub struct ToolGateway<'a> {
     pub state: &'a AppState,
     pub task_id: &'a str,
+    pub run_id: &'a str,
     pub profile: PermissionProfile,
     pub cancel: Option<&'a AtomicBool>,
 }
@@ -669,7 +670,19 @@ impl<'a> ToolGateway<'a> {
             return ToolOutcome::fail("invalid_arguments", "工具参数必须是 JSON 对象");
         };
 
-        let idem = is_idempotent(name).then(|| idempotency_key(self.task_id, name, &args));
+        match sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM agent_tasks WHERE id=? AND run_id=? AND state='running')",
+        )
+        .bind(self.task_id)
+        .bind(self.run_id)
+        .fetch_one(&self.state.db)
+        .await
+        {
+            Ok(true) => (),
+            Ok(false) => return ToolOutcome::fail("task_not_running", "运行已结束"),
+            Err(_) => return ToolOutcome::fail("db_error", "无法校验运行状态"),
+        }
+        let idem = is_idempotent(name).then(|| idempotency_key(self.run_id, name, &args));
         if let Some(key) = idem.as_deref() {
             if let Ok(Some(stored)) = sqlx::query_scalar::<_, String>(
                 "SELECT result_json FROM tool_idempotency WHERE key=?",
@@ -681,7 +694,7 @@ impl<'a> ToolGateway<'a> {
                 if let Ok(outcome) = serde_json::from_str::<ToolOutcome>(&stored) {
                     let mut cached = outcome;
                     cached.warnings.push("命中幂等缓存，未重复执行".into());
-                    let _ = journal::record_tool_call(
+                    if let Err(error) = journal::record_tool_call(
                         &self.state.db,
                         self.task_id,
                         name,
@@ -692,7 +705,10 @@ impl<'a> ToolGateway<'a> {
                         0,
                         Some(key),
                     )
-                    .await;
+                    .await
+                    {
+                        return ToolOutcome::fail("audit_failed", error.to_string());
+                    }
                     let _ = journal::append_event(
                         &self.state.db,
                         self.task_id,
@@ -706,7 +722,16 @@ impl<'a> ToolGateway<'a> {
         }
 
         let started = Instant::now();
-        let outcome = execute(self.state, self.task_id, name, &args).await;
+        let outcome = if name == "plan.submit" {
+            let result = plan::submit(self.state, self.task_id, self.run_id, &args, started).await;
+            // 成功调用已与方案一起记录。失败调用走通用审计。
+            if result.ok {
+                return result;
+            }
+            result
+        } else {
+            execute(self.state, name, &args).await
+        };
         let duration = started.elapsed().as_millis() as u64;
 
         if outcome.ok {
@@ -723,7 +748,7 @@ impl<'a> ToolGateway<'a> {
             }
         }
 
-        let _ = journal::record_tool_call(
+        if let Err(error) = journal::record_tool_call(
             &self.state.db,
             self.task_id,
             name,
@@ -734,7 +759,10 @@ impl<'a> ToolGateway<'a> {
             duration,
             idem.as_deref(),
         )
-        .await;
+        .await
+        {
+            return ToolOutcome::fail("audit_failed", error.to_string());
+        }
         let _ = journal::append_event(
             &self.state.db,
             self.task_id,
@@ -753,7 +781,7 @@ impl<'a> ToolGateway<'a> {
     }
 }
 
-async fn execute(state: &AppState, task_id: &str, name: &str, args: &Value) -> ToolOutcome {
+async fn execute(state: &AppState, name: &str, args: &Value) -> ToolOutcome {
     match name {
         "source.list" => evidence::source_list(state).await,
         "source.fetch" => evidence::source_fetch(state, args).await,
@@ -773,7 +801,6 @@ async fn execute(state: &AppState, task_id: &str, name: &str, args: &Value) -> T
         "patch.classify" => matching::classify(args).await,
         "patch.name" => matching::name(args).await,
         "publication.compose" => plan::compose(args).await,
-        "plan.submit" => plan::submit(state, task_id, args).await,
         FINISH => ToolOutcome::ok(json!({"finished": true})),
         _ => ToolOutcome::fail("unknown_tool", format!("未知工具：{name}")),
     }

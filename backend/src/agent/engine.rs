@@ -7,7 +7,7 @@
 //! 具体“下一步做什么”由 Runtime 中的模型决定；这里只做确定性控制。
 
 use super::{
-    journal, prompt, review,
+    journal, prompt,
     runtime::{self, AgentContext, AgentRuntime, RuntimeError, RuntimeOutcome, RuntimeRequest},
 };
 use crate::{
@@ -17,80 +17,43 @@ use crate::{
 use serde_json::{json, Value};
 use sqlx::Row;
 use std::sync::Arc;
-use tracing::{info, warn};
+use tracing::warn;
 
 const SUMMARY_LIMIT: usize = 8_000;
 
-/// 启动恢复：把上次进程退出时仍标记为 running 的任务重新排队。
-pub fn start(state: &AppState) {
-    let state = state.clone();
-    tokio::spawn(async move {
-        recover(&state).await;
-    });
-}
-
-pub async fn recover(state: &AppState) {
-    if let Err(error) = sqlx::query(
-        "UPDATE agent_tasks SET state='queued',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE state='running'",
-    )
-    .execute(&state.db)
-    .await
-    {
-        warn!("恢复运行中任务失败：{error}");
-        return;
-    }
-    let rows = match sqlx::query(
-        "SELECT id FROM agent_tasks WHERE state='queued' ORDER BY created_at LIMIT 100",
+/// 在启动 HTTP 和轮询之前恢复。提交和日志已原子落库时，无需再调用模型。
+pub async fn recover(state: &AppState) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE agent_tasks SET state=CASE WHEN EXISTS(SELECT 1 FROM agent_reviews r WHERE r.task_id=agent_tasks.id AND r.state='pending') THEN 'waiting_review' ELSE 'queued' END,run_id=NULL,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE state IN ('running','queued')")
+        .execute(&state.db).await?;
+    let ids = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM agent_tasks WHERE state='queued' ORDER BY created_at",
     )
     .fetch_all(&state.db)
-    .await
-    {
-        Ok(rows) => rows,
-        Err(error) => {
-            warn!("读取待恢复任务失败：{error}");
-            return;
-        }
-    };
-    if !rows.is_empty() {
-        info!("恢复 {} 个排队任务", rows.len());
+    .await?;
+    for id in ids {
+        spawn(state.clone(), id);
     }
-    for row in rows {
-        spawn(state.clone(), row.get::<String, _>("id"));
-    }
+    Ok(())
 }
 
-/// 并发受限地启动任务。任务状态由 `claim` 原子领取，重复启动不会重复执行。
 pub fn spawn(state: AppState, task_id: String) {
     tokio::spawn(async move {
         let _permit = state.tasks.acquire().await;
-        let Some(token) = claim(&state, &task_id).await else {
-            return;
-        };
-        run_claimed(&state, &task_id, &token).await;
-        state.tasks.finish(&task_id);
+        let token = uuid::Uuid::new_v4().to_string();
+        state.tasks.begin(&token);
+        match claim(&state, &task_id, &token).await {
+            Ok(true) => run_claimed(&state, &task_id, &token).await,
+            Ok(false) => (),
+            Err(error) => warn!(task_id, "领取任务失败：{error}"),
+        }
+        state.tasks.finish(&token);
     });
 }
 
-async fn claim(state: &AppState, task_id: &str) -> Option<String> {
-    let updated = sqlx::query(
-        "UPDATE agent_tasks
-         SET state='running',started_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),
-             finished_at=NULL,error=NULL,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
-         WHERE id=? AND state='queued'",
-    )
-    .bind(task_id)
-    .execute(&state.db)
-    .await
-    .ok()?;
-    if updated.rows_affected() == 0 {
-        return None;
-    }
-    sqlx::query_scalar("SELECT started_at FROM agent_tasks WHERE id=?")
-        .bind(task_id)
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten()
+async fn claim(state: &AppState, task_id: &str, token: &str) -> Result<bool, sqlx::Error> {
+    let result=sqlx::query("UPDATE agent_tasks SET state='running',run_id=?,started_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),finished_at=NULL,error=NULL,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND state='queued'")
+        .bind(token).bind(task_id).execute(&state.db).await?;
+    Ok(result.rows_affected() == 1)
 }
 
 async fn run_claimed(state: &AppState, task_id: &str, token: &str) {
@@ -100,7 +63,22 @@ async fn run_claimed(state: &AppState, task_id: &str, token: &str) {
     let outcome = loop {
         match execute(state, task_id, token).await {
             Ok(outcome) => break Ok(outcome),
-            Err(error) if error.retryable && attempt < MAX_TASK_RETRIES => {
+            Err(error)
+                if error.retryable
+                    && attempt < MAX_TASK_RETRIES
+                    && !state.tasks.is_cancelled(token) =>
+            {
+                match sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM agent_reviews WHERE task_id=? AND state='pending'",
+                )
+                .bind(task_id)
+                .fetch_one(&state.db)
+                .await
+                {
+                    Ok(0) => (),
+                    Ok(_) => break Err(error),
+                    Err(e) => break Err(RuntimeError::new("db_error", e.to_string())),
+                }
                 attempt += 1;
                 let _ = journal::append_event(
                     &state.db,
@@ -150,7 +128,7 @@ async fn execute(
     token: &str,
 ) -> Result<RuntimeOutcome, RuntimeError> {
     let row = sqlx::query(
-        "SELECT runtime,model,goal,kind,input_json FROM agent_tasks WHERE id=? AND started_at=?",
+        "SELECT runtime,model,goal,kind,input_json FROM agent_tasks WHERE id=? AND state='running' AND run_id=?",
     )
     .bind(task_id)
     .bind(token)
@@ -194,13 +172,17 @@ async fn execute(
     )
     .await;
 
-    let cancel = state.tasks.begin(task_id);
-    if state.tasks.is_cancelled(task_id) {
+    let cancel = state
+        .tasks
+        .flag(token)
+        .ok_or_else(|| RuntimeError::new("cancelled", "运行已结束"))?;
+    if state.tasks.is_cancelled(token) {
         return Err(RuntimeError::new("cancelled", "任务在启动前已被取消"));
     }
     let context = AgentContext {
         state,
         task_id,
+        run_id: token,
         request,
         profile: PermissionProfile::ingest(),
         cancel,
@@ -214,88 +196,18 @@ async fn persist_outcome(
     token: &str,
     outcome: RuntimeOutcome,
 ) -> Result<(), sqlx::Error> {
-    let current: Option<String> =
-        sqlx::query_scalar("SELECT state FROM agent_tasks WHERE id=? AND started_at=?")
-            .bind(task_id)
-            .bind(token)
-            .fetch_optional(&state.db)
-            .await?;
-    let Some(current) = current else {
-        return Ok(());
-    };
-    let review_id: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM agent_reviews WHERE task_id=? AND state='pending' LIMIT 1",
-    )
-    .bind(task_id)
-    .fetch_optional(&state.db)
-    .await?;
-
     let summary: String = outcome.summary.chars().take(SUMMARY_LIMIT).collect();
-    let usage_json = serde_json::to_string(&outcome.usage).unwrap_or_else(|_| "{}".to_owned());
-    let (next_state, error, finished) = match outcome.status.as_str() {
-        "needs_review" if review_id.is_some() => ("waiting_review".to_owned(), None, false),
-        "needs_review" => (
-            "failed".to_owned(),
-            Some("Agent 声明需要审核，但没有提交任何归档方案".to_owned()),
-            true,
-        ),
-        "blocked" => ("failed".to_owned(), Some(summary.clone()), true),
-        "rejected" => ("rejected".to_owned(), None, true),
-        "cancelled" => ("cancelled".to_owned(), None, true),
-        "completed" if review_id.is_some() => ("waiting_review".to_owned(), None, false),
+    let (next, error) = match outcome.status.as_str() {
+        "needs_review" => ("failed", Some("Agent 声明需要审核，但没有提交任何归档方案")),
         "completed" => (
-            "failed".to_owned(),
-            Some("Agent 未提交归档方案就声明完成；任务需要重新运行".to_owned()),
-            true,
+            "failed",
+            Some("Agent 未提交归档方案就声明完成；任务需要重新运行"),
         ),
-        _ => (
-            "failed".to_owned(),
-            Some(format!("运行时返回了无法识别的状态：{}", outcome.status)),
-            true,
-        ),
+        "rejected" => ("rejected", None),
+        "cancelled" => ("cancelled", None),
+        _ => ("failed", Some(summary.as_str())),
     };
-    // plan.submit 已在事务内把任务置为 waiting_review；这里不得把它覆盖回 running。
-    let next_state = if current == "waiting_review" && next_state != "failed" {
-        "waiting_review".to_owned()
-    } else {
-        next_state
-    };
-
-    let finished_expr = if finished && next_state != "waiting_review" {
-        "strftime('%Y-%m-%dT%H:%M:%fZ','now')"
-    } else {
-        "finished_at"
-    };
-    sqlx::query(&format!(
-        "UPDATE agent_tasks SET state=?,usage_json=?,result_json=json_set(COALESCE(result_json,'{{}}'),'$.summary',?),error=?,finished_at={finished_expr},updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND started_at=?"
-    ))
-    .bind(&next_state)
-    .bind(&usage_json)
-    .bind(&summary)
-    .bind(&error)
-    .bind(task_id)
-    .bind(token)
-    .execute(&state.db)
-    .await?;
-
-    let _ = journal::append_event(
-        &state.db,
-        task_id,
-        "result",
-        &json!({
-            "status": next_state,
-            "summary": summary,
-            "final_text": outcome.final_text,
-            "usage": outcome.usage,
-            "review_id": review_id,
-        }),
-    )
-    .await;
-
-    if next_state == "waiting_review" {
-        review::maybe_auto_publish(state, task_id).await;
-    }
-    Ok(())
+    finish_run(state,task_id,token,next,error,"result",json!({"status": outcome.status,"summary":summary,"final_text":outcome.final_text,"usage":outcome.usage})).await
 }
 
 async fn persist_error(
@@ -304,119 +216,119 @@ async fn persist_error(
     token: &str,
     error: RuntimeError,
 ) -> Result<(), sqlx::Error> {
-    let (next_state, clear_error, finished) = match error.code.as_str() {
-        "paused" => ("paused", true, false),
-        "cancelled" | "task_not_found" => ("cancelled", true, true),
-        _ => ("failed", false, true),
-    };
-    let message = if clear_error {
+    let message = format!("{}: {}", error.code, error.message);
+    finish_run(
+        state,
+        task_id,
+        token,
+        "failed",
+        Some(&message),
+        "error",
+        json!({"code":error.code,"message":error.message,"retryable":error.retryable}),
+    )
+    .await
+}
+
+/// 只有本轮仍持有 running 才能提交结果。已落库的方案即使在收尾时断线也交给人工核查。
+#[allow(clippy::too_many_arguments)]
+async fn finish_run(
+    state: &AppState,
+    task_id: &str,
+    token: &str,
+    next: &str,
+    error: Option<&str>,
+    kind: &str,
+    payload: Value,
+) -> Result<(), sqlx::Error> {
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM agent_reviews WHERE task_id=? AND state='pending')",
+    )
+    .bind(task_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let next = if pending { "waiting_review" } else { next };
+    let error = if pending
+        && matches!(
+            payload["status"].as_str(),
+            Some("completed" | "needs_review")
+        ) {
         None
     } else {
-        Some(format!("{}: {}", error.code, error.message))
+        error
     };
-    let finished_expr = if finished {
-        "strftime('%Y-%m-%dT%H:%M:%fZ','now')"
-    } else {
-        "finished_at"
-    };
-    sqlx::query(&format!(
-        "UPDATE agent_tasks SET state=?,error=?,finished_at={finished_expr},updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND started_at=?"
-    ))
-    .bind(next_state)
-    .bind(&message)
-    .bind(task_id)
-    .bind(token)
-    .execute(&state.db)
-    .await?;
-    let _ = journal::append_event(
-        &state.db,
-        task_id,
-        "error",
-        &json!({
-            "state": next_state,
-            "code": error.code,
-            "message": error.message,
-            "retryable": error.retryable,
-        }),
-    )
-    .await;
-    Ok(())
+    let updated=sqlx::query("UPDATE agent_tasks SET state=?,run_id=NULL,usage_json=COALESCE(?,usage_json),result_json=json_set(COALESCE(result_json,'{}'),'$.summary',?),error=?,finished_at=CASE WHEN ? THEN NULL ELSE strftime('%Y-%m-%dT%H:%M:%fZ','now') END,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND state='running' AND run_id=?")
+        .bind(next).bind(payload.get("usage").map(Value::to_string)).bind(payload["summary"].as_str()).bind(error).bind(pending).bind(task_id).bind(token).execute(&mut *tx).await?;
+    if updated.rows_affected() == 1 {
+        journal::append_event(&mut *tx, task_id, kind, &payload).await?;
+    }
+    tx.commit().await
 }
 
-/// 人工暂停：立即让运行时退出，但保留可恢复状态。
 pub async fn pause(state: &AppState, task_id: &str) -> Result<(), String> {
-    let updated = sqlx::query(
-        "UPDATE agent_tasks SET state='paused',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND state IN ('queued','running','waiting_review')",
-    )
-    .bind(task_id)
-    .execute(&state.db)
-    .await
-    .map_err(|_| "暂停任务失败".to_owned())?;
-    if updated.rows_affected() == 0 {
-        return Err("任务不在可暂停状态".into());
-    }
-    state.tasks.cancel(task_id);
-    let _ = journal::append_event(&state.db, task_id, "control", &json!({"action":"pause"})).await;
-    Ok(())
+    control(state, task_id, "pause").await
 }
-
-/// 人工恢复：重新排队，沿用已有证据与人工指令。
 pub async fn resume(state: &AppState, task_id: &str) -> Result<(), String> {
-    let updated = sqlx::query(
-        "UPDATE agent_tasks SET state='queued',error=NULL,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND state IN ('paused','queued','failed')",
-    )
-    .bind(task_id)
-    .execute(&state.db)
-    .await
-    .map_err(|_| "恢复任务失败".to_owned())?;
-    if updated.rows_affected() == 0 {
-        return Err("任务不在可恢复状态".into());
-    }
-    state.tasks.finish(task_id);
-    let _ = journal::append_event(&state.db, task_id, "control", &json!({"action":"resume"})).await;
-    spawn(state.clone(), task_id.to_owned());
-    Ok(())
+    control(state, task_id, "resume").await
 }
-
 pub async fn cancel(state: &AppState, task_id: &str) -> Result<(), String> {
-    let updated = sqlx::query(
-        "UPDATE agent_tasks SET state='cancelled',finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND state NOT IN ('succeeded','cancelled','rejected')",
-    )
-    .bind(task_id)
-    .execute(&state.db)
-    .await
-    .map_err(|_| "取消任务失败".to_owned())?;
-    if updated.rows_affected() == 0 {
-        return Err("任务已处于终态".into());
-    }
-    state.tasks.cancel(task_id);
-    let _ = journal::append_event(&state.db, task_id, "control", &json!({"action":"cancel"})).await;
-    Ok(())
+    control(state, task_id, "cancel").await
+}
+pub async fn rerun(state: &AppState, task_id: &str) -> Result<(), String> {
+    control(state, task_id, "rerun").await
 }
 
-pub async fn rerun(state: &AppState, task_id: &str) -> Result<(), String> {
-    let review_state: Option<String> =
-        sqlx::query_scalar("SELECT state FROM agent_reviews WHERE task_id=?")
+async fn control(state: &AppState, task_id: &str, action: &str) -> Result<(), String> {
+    let db_err = |e: sqlx::Error| format!("任务控制失败：{e}");
+    let mut tx = state
+        .db
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(db_err)?;
+    let row=sqlx::query("SELECT t.state,t.run_id,r.id AS review_id,r.state AS decision,r.plan_json FROM agent_tasks t LEFT JOIN agent_reviews r ON r.task_id=t.id WHERE t.id=?").bind(task_id).fetch_one(&mut *tx).await.map_err(db_err)?;
+    let run: Option<String> = row.get("run_id");
+    let decision: Option<&str> = row.get("decision");
+    if decision == Some("approved") {
+        return Err("任务已审核通过".into());
+    }
+    let next = match (action, row.get::<&str, _>("state")) {
+        ("pause", "queued" | "running" | "waiting_review") => "paused",
+        ("resume", "paused" | "failed") if decision == Some("pending") => "waiting_review",
+        ("resume", "paused" | "failed") => "queued",
+        ("cancel", "queued" | "paused" | "running" | "waiting_review" | "failed") => "cancelled",
+        ("rerun", "paused" | "failed" | "cancelled" | "waiting_review" | "rejected") => "queued",
+        _ => return Err("当前任务状态不允许此操作".into()),
+    };
+    if matches!(action, "rerun" | "cancel") && decision.is_some() {
+        // 旧审核 ID 永不复用；撤回前保存完整记录，防止旧浏览器操作落到新方案。
+        let snapshot=sqlx::query_scalar::<_,String>("SELECT json_object('id',id,'plan',json(plan_json),'decision',state,'corrections',json(corrections_json),'reviewer',reviewer,'instructions',instructions,'decided_at',decided_at) FROM agent_reviews WHERE task_id=?").bind(task_id).fetch_one(&mut *tx).await.map_err(db_err)?;
+        journal::append_event(
+            &mut *tx,
+            task_id,
+            "review_retired",
+            &serde_json::from_str(&snapshot).map_err(|e| e.to_string())?,
+        )
+        .await
+        .map_err(db_err)?;
+        sqlx::query("DELETE FROM agent_reviews WHERE task_id=?")
             .bind(task_id)
-            .fetch_optional(&state.db)
+            .execute(&mut *tx)
             .await
-            .map_err(|_| "读取审核状态失败".to_owned())?;
-    if review_state.as_deref() == Some("approved") {
-        return Err("任务已审核通过，不能重跑；如需更新请创建新任务".into());
+            .map_err(db_err)?;
     }
-    let updated = sqlx::query(
-        "UPDATE agent_tasks SET state='queued',step=0,error=NULL,result_json=NULL,usage_json='{}',started_at=NULL,finished_at=NULL,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND state IN ('queued','paused','failed','cancelled','waiting_review','succeeded')",
-    )
-    .bind(task_id)
-    .execute(&state.db)
-    .await
-    .map_err(|_| "重跑任务失败".to_owned())?;
-    if updated.rows_affected() == 0 {
-        return Err("任务不在可重跑状态".into());
+    let reset = action == "rerun";
+    sqlx::query("UPDATE agent_tasks SET state=?,run_id=NULL,step=CASE WHEN ? THEN 0 ELSE step END,error=NULL,result_json=CASE WHEN ? THEN NULL ELSE result_json END,usage_json=CASE WHEN ? THEN '{}' ELSE usage_json END,started_at=CASE WHEN ? THEN NULL ELSE started_at END,finished_at=CASE WHEN ? THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') END,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?")
+        .bind(next).bind(reset).bind(reset).bind(reset).bind(reset).bind(next=="cancelled").bind(task_id).execute(&mut *tx).await.map_err(db_err)?;
+    journal::append_event(&mut *tx, task_id, "control", &json!({"action":action}))
+        .await
+        .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
+    if let Some(token) = run {
+        state.tasks.cancel(&token);
     }
-    state.tasks.finish(task_id);
-    let _ = journal::append_event(&state.db, task_id, "control", &json!({"action":"rerun"})).await;
-    spawn(state.clone(), task_id.to_owned());
+    if next == "queued" {
+        spawn(state.clone(), task_id.to_owned());
+    }
     Ok(())
 }
 

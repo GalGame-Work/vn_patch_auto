@@ -84,6 +84,7 @@ impl RuntimeError {
 pub struct AgentContext<'a> {
     pub state: &'a AppState,
     pub task_id: &'a str,
+    pub run_id: &'a str,
     pub request: RuntimeRequest,
     pub profile: PermissionProfile,
     pub cancel: Arc<AtomicBool>,

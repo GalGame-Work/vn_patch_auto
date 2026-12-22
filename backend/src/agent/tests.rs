@@ -224,6 +224,175 @@ fn plan_args(evidence_id: &str, storage_path: &str, hash: &str) -> Value {
     })
 }
 
+fn decision() -> ReviewDecisionInput {
+    ReviewDecisionInput {
+        corrections: json!({}),
+        instructions: None,
+        reviewer: None,
+    }
+}
+
+async fn running(state: &AppState, id: &str, goal: &str) -> String {
+    let task = pipeline::insert_task(
+        state,
+        "ingest_source",
+        goal,
+        "manual",
+        json!({"evidence_id":id}),
+        "",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE agent_tasks SET state='running', run_id='test-run' WHERE id=?")
+        .bind(&task)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    task
+}
+
+fn gateway<'a>(state: &'a AppState, task: &'a str) -> tools::ToolGateway<'a> {
+    tools::ToolGateway {
+        state,
+        task_id: task,
+        run_id: "test-run",
+        profile: tools::PermissionProfile::ingest(),
+        cancel: None,
+    }
+}
+
+#[tokio::test]
+async fn review_is_fenced_until_exit_and_decision_is_atomic() {
+    let env = test_support::env(None).await;
+    let state = &env.state;
+    let (path, hash) = write_test_zip(state);
+    let id = insert_evidence(state, "补丁", "更新").await;
+    let task = running(state, &id, "首次").await;
+    let gw = gateway(state, &task);
+    let plan = plan_args(&id, &path, &hash);
+    let (a, b) = tokio::join!(
+        gw.invoke("plan.submit", plan.clone()),
+        gw.invoke("plan.submit", plan.clone())
+    );
+    assert!(a.ok && b.ok);
+    assert_eq!(a.data, b.data);
+    let rid = a.data["review_id"].as_str().unwrap();
+    assert_eq!(tool_sequence(state, &task).await, vec!["plan.submit"]);
+    assert!(review::list(state, Some("pending"), 10)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(review::decide(state, rid, true, decision()).await.is_err());
+    engine::pause(state, &task).await.unwrap();
+    assert!(!gw.invoke("plan.submit", plan.clone()).await.ok);
+    assert!(review::decide(state, rid, false, decision()).await.is_err());
+    engine::resume(state, &task).await.unwrap();
+    let (a, b) = tokio::join!(
+        review::decide(state, rid, true, decision()),
+        review::decide(state, rid, true, decision())
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM telegram_publications")
+            .fetch_one(&state.db)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(engine::rerun(state, &task).await.is_err());
+    let task2 = running(state, &id, "新版").await;
+    let gw = gateway(state, &task2);
+    assert_eq!(
+        gw.invoke("plan.submit", plan.clone()).await.error_code(),
+        Some("duplicate_archive")
+    );
+    let mut update = plan;
+    update["work"]["chinese_title"] = json!("未审核标题");
+    update["project"]["summary"] = json!("未审核摘要");
+    update["version"]["version"] = json!("2.0");
+    update["version"]["content_hash"] = json!("revision-two");
+    update["version"]["source_url"] = json!("https://example.org/secret");
+    update["archives"] = json!([]);
+    let result = gw.invoke("plan.submit", update).await;
+    assert!(result.ok);
+    engine::recover(state).await.unwrap();
+    let rid = result.data["review_id"].as_str().unwrap();
+    for endpoint in ["games", "patches"] {
+        use tower::ServiceExt;
+        let response = crate::routes::router(state.clone())
+            .oneshot(
+                axum::http::Request::get(format!("/api/{endpoint}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 10000)
+            .await
+            .unwrap();
+        let data = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(data.contains("月姬") && !data.contains("未审核") && !data.contains("secret"));
+        if endpoint == "patches" {
+            assert!(data.contains("1.0"));
+        }
+    }
+    let (a, b) = tokio::join!(
+        review::decide(state, rid, false, decision()),
+        review::decide(state, rid, true, decision())
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT status FROM patch_projects")
+            .fetch_one(&state.db)
+            .await
+            .unwrap(),
+        "approved"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_review_and_rerun_cannot_reuse_old_run_or_review() {
+    let env = test_support::env(None).await;
+    let state = &env.state;
+    let id = insert_evidence(state, "补丁", "更新").await;
+    let (path, hash) = write_test_zip(state);
+    let task = running(state, &id, "处理").await;
+    let gw = gateway(state, &task);
+    let plan = plan_args(&id, &path, &hash);
+    let result = gw.invoke("plan.submit", plan.clone()).await;
+    let rid = result.data["review_id"].as_str().unwrap();
+    engine::cancel(state, &task).await.unwrap();
+    engine::recover(state).await.unwrap();
+    assert!(review::decide(state, rid, true, decision()).await.is_err());
+    engine::rerun(state, &task).await.unwrap();
+    assert!(!gw.invoke("plan.submit", plan).await.ok);
+    wait_state(state, &task, &["failed"]).await;
+    assert!(review::list(state, None, 10).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn audit_failure_rolls_back_submission() {
+    let env = test_support::env(None).await;
+    let state = &env.state;
+    let id = insert_evidence(state, "补丁", "更新").await;
+    let (path, hash) = write_test_zip(state);
+    let task = running(state, &id, "处理").await;
+    sqlx::query("CREATE TRIGGER fail_audit BEFORE INSERT ON agent_tool_calls WHEN NEW.status='ok' BEGIN SELECT RAISE(ABORT,'audit unavailable'); END").execute(&state.db).await.unwrap();
+    let result = gateway(state, &task)
+        .invoke("plan.submit", plan_args(&id, &path, &hash))
+        .await;
+    assert_eq!(result.error_code(), Some("db_error"));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM agent_reviews")
+            .fetch_one(&state.db)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
 #[tokio::test]
 async fn valid_input_submits_plan_then_human_review_creates_preview() {
     let mock = mock_model().await;

@@ -145,13 +145,13 @@ impl OpenCodeRuntime {
     async fn register_mcp(&self, ctx: &AgentContext<'_>) -> Result<(), RuntimeError> {
         let url = self.mcp_url(ctx)?;
         let token = ctx.state.cfg.mcp_token.clone().unwrap_or_default();
-        let name = mcp_server_name(ctx.task_id);
+        let name = mcp_server_name(ctx.run_id);
         let body = json!({
             "config": {
                 "type": "remote",
                 "url": url,
                 "codemode": false,
-                "headers": { "Authorization": format!("Bearer {token}") },
+            "headers": { "Authorization": format!("Bearer {token}"), "X-Run-Id": ctx.run_id },
                 "timeout": {
                     "startup": 10000,
                     "catalog": 10000,
@@ -256,7 +256,7 @@ impl OpenCodeRuntime {
     }
 
     async fn create_session(&self, ctx: &AgentContext<'_>) -> Result<String, RuntimeError> {
-        let name = mcp_server_name(ctx.task_id);
+        let name = mcp_server_name(ctx.run_id);
         let opencode = &ctx.state.cfg.agent.opencode;
         let mut body = json!({
             "title": format!("vn_patch task {}", ctx.task_id),
@@ -462,7 +462,7 @@ impl AgentRuntime for OpenCodeRuntime {
             ));
         }
         self.register_mcp(&ctx).await?;
-        let name = mcp_server_name(ctx.task_id);
+        let name = mcp_server_name(ctx.run_id);
         let _ = journal::append_event(
             &ctx.state.db,
             ctx.task_id,

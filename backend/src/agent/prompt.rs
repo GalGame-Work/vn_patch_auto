@@ -80,8 +80,8 @@ pub async fn build(state: &AppState, task_id: &str) -> Result<BuiltPrompt, Strin
         .filter(|value| !value.is_empty())
     {
         let evidence =
-            sqlx::query("SELECT url,title,content,content_hash FROM evidence WHERE id=?")
-                .bind(evidence_id)
+            sqlx::query("SELECT COALESCE(r.url,e.url) AS url,r.title,r.content,r.content_hash FROM evidence e JOIN evidence_revisions r ON e.id=r.evidence_id WHERE e.id=? AND r.revision=COALESCE(?,e.revision)")
+                .bind(evidence_id).bind(input["revision"].as_i64())
                 .fetch_optional(&state.db)
                 .await
                 .map_err(|_| "读取证据失败".to_owned())?;

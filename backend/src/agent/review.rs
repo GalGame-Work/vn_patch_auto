@@ -11,7 +11,6 @@ use crate::{models::ReviewDecisionInput, state::AppState};
 use serde_json::{json, Value};
 use sqlx::{Row, Sqlite, Transaction};
 use std::time::Duration;
-use tracing::warn;
 use uuid::Uuid;
 
 const TELEGRAM_LIMIT: usize = 4096;
@@ -36,7 +35,7 @@ pub async fn list(
                 "SELECT r.id,r.task_id,r.state,r.reviewer,r.created_at,r.decided_at,r.plan_json,
                         t.kind,t.goal,t.state AS task_state,t.model
                  FROM agent_reviews r JOIN agent_tasks t ON t.id=r.task_id
-                 WHERE r.state=? ORDER BY r.created_at DESC LIMIT ?",
+                 WHERE r.state=? AND (r.state!='pending' OR t.state='waiting_review') ORDER BY r.created_at DESC LIMIT ?",
             )
             .bind(status)
             .bind(limit)
@@ -46,7 +45,7 @@ pub async fn list(
                 "SELECT r.id,r.task_id,r.state,r.reviewer,r.created_at,r.decided_at,r.plan_json,
                         t.kind,t.goal,t.state AS task_state,t.model
                  FROM agent_reviews r JOIN agent_tasks t ON t.id=r.task_id
-                 ORDER BY r.state='pending' DESC, r.created_at DESC LIMIT ?",
+                 WHERE r.state!='pending' OR t.state='waiting_review' ORDER BY r.state='pending' DESC, r.created_at DESC LIMIT ?",
             )
             .bind(limit)
             .fetch_all(&state.db)
@@ -133,7 +132,7 @@ pub async fn decide(
     }
     let task_id: String = row.get("task_id");
     let task_state: String = row.get("task_state");
-    if !matches!(task_state.as_str(), "waiting_review" | "paused" | "running") {
+    if task_state != "waiting_review" {
         return Err("任务不在等待审核状态".into());
     }
     let plan_json: String = row.get("plan_json");
@@ -148,6 +147,23 @@ pub async fn decide(
     }
 }
 
+async fn claim_review<'a>(
+    state: &'a AppState,
+    task_id: &str,
+    review_id: &str,
+) -> Result<Transaction<'a, Sqlite>, String> {
+    let mut tx = state
+        .db
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|_| "开始审核事务失败")?;
+    let ready:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agent_reviews r JOIN agent_tasks t ON t.id=r.task_id WHERE r.id=? AND r.task_id=? AND r.state='pending' AND t.state='waiting_review' AND t.run_id IS NULL)").bind(review_id).bind(task_id).fetch_one(&mut *tx).await.map_err(|_|"核对审核状态失败")?;
+    if !ready {
+        return Err("审核已处理或任务状态已改变".into());
+    }
+    Ok(tx)
+}
+
 async fn approve_inner(
     state: &AppState,
     review_id: &str,
@@ -155,32 +171,35 @@ async fn approve_inner(
     snapshot: &mut Value,
     input: ReviewDecisionInput,
 ) -> Result<Value, String> {
-    let work_id = snapshot_string(snapshot, "work_id")?;
-    let project_id = snapshot_string(snapshot, "project_id")?;
-    let version_id = snapshot_string(snapshot, "version_id")?;
-    let archive_ids = snapshot
-        .get("archive_ids")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let mut tx = claim_review(state, task_id, review_id).await?;
     let corrections = input.corrections.clone();
     let reviewer = input.reviewer.unwrap_or_else(|| "human".into());
-
-    let mut tx = state
-        .db
-        .begin()
-        .await
-        .map_err(|_| "开始审核事务失败".to_owned())?;
-    apply_corrections(&mut tx, &work_id, &project_id, &version_id, &corrections).await?;
     if let Some(normalized) = snapshot.get_mut("normalized") {
         merge_object(normalized, &corrections);
     }
+    let staged = snapshot["schema"] == "vn_patch_archive_plan/2";
+    if staged {
+        crate::tools::plan::materialize(state, &mut tx, snapshot)
+            .await
+            .map_err(|out| {
+                out.error
+                    .map(|err| err.message)
+                    .unwrap_or_else(|| "方案入库失败".into())
+            })?;
+    }
+    let work_id = snapshot_string(snapshot, "work_id")?;
+    let project_id = snapshot_string(snapshot, "project_id")?;
+    let version_id = snapshot_string(snapshot, "version_id")?;
+    let archive_ids: Vec<String> =
+        serde_json::from_value(snapshot["archive_ids"].clone()).map_err(|_| "归档列表无效")?;
+    if !staged {
+        apply_corrections(&mut tx, &work_id, &project_id, &version_id, &corrections).await?;
+    }
+    sqlx::query("UPDATE patch_versions SET visible=1 WHERE id=?")
+        .bind(&version_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| "更新版本状态失败")?;
     if !snapshot.get("policy").is_some_and(Value::is_object) {
         snapshot["policy"] = json!({});
     }
@@ -189,7 +208,7 @@ async fn approve_inner(
     snapshot["policy"]["auto_publish_eligible"] = json!(false);
 
     sqlx::query(
-        "UPDATE patch_projects SET status='approved',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND status IN ('pending_review','draft')",
+        "UPDATE patch_projects SET status='approved',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",
     )
     .bind(&project_id)
     .execute(&mut *tx)
@@ -225,12 +244,14 @@ async fn approve_inner(
     .execute(&mut *tx)
     .await
     .map_err(|_| "更新任务状态失败".to_owned())?;
-    tx.commit()
-        .await
-        .map_err(|_| "提交审核事务失败".to_owned())?;
-
-    let publication =
-        ensure_publication(state, &version_id, archive_ids.first().map(String::as_str)).await?;
+    let publication = ensure_publication(
+        state,
+        &mut tx,
+        &version_id,
+        archive_ids.first().map(String::as_str),
+    )
+    .await?;
+    tx.commit().await.map_err(|_| "提交审核事务失败")?;
     let _ = crate::agent::journal::append_event(
         &state.db,
         task_id,
@@ -269,11 +290,7 @@ async fn reject_inner(
     let version_id = snapshot.get("version_id").and_then(Value::as_str);
     let reviewer = input.reviewer.unwrap_or_else(|| "human".into());
 
-    let mut tx = state
-        .db
-        .begin()
-        .await
-        .map_err(|_| "开始审核事务失败".to_owned())?;
+    let mut tx = claim_review(state, task_id, review_id).await?;
     sqlx::query(
         "UPDATE agent_reviews SET state='rejected',corrections_json=?,instructions=?,reviewer=?,decided_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",
     )
@@ -285,14 +302,14 @@ async fn reject_inner(
     .await
     .map_err(|_| "更新审核单失败".to_owned())?;
     if let Some(project_id) = project_id {
-        sqlx::query("UPDATE patch_projects SET status='rejected',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?")
+        sqlx::query("UPDATE patch_projects SET status='rejected',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND status='pending_review'")
             .bind(project_id)
             .execute(&mut *tx)
             .await
             .map_err(|_| "更新补丁项目失败".to_owned())?;
     }
     if let Some(version_id) = version_id {
-        sqlx::query("UPDATE archives SET state='rejected' WHERE patch_version_id=? AND state IN ('pending_review','approved')")
+        sqlx::query("UPDATE archives SET state='rejected' WHERE patch_version_id=? AND state='pending_review'")
             .bind(version_id)
             .execute(&mut *tx)
             .await
@@ -488,16 +505,17 @@ fn snapshot_string(snapshot: &Value, key: &str) -> Result<String, String> {
 }
 
 /// 为已批准的版本生成发布预览；同一版本已有预览或已发布时不重复创建。
-pub async fn ensure_publication(
+async fn ensure_publication(
     state: &AppState,
+    tx: &mut Transaction<'_, Sqlite>,
     version_id: &str,
     archive_id: Option<&str>,
 ) -> Result<Value, String> {
     if let Some(row) = sqlx::query(
-        "SELECT id,preview_text,state FROM telegram_publications WHERE patch_version_id=? AND state IN ('preview','sending','published') ORDER BY created_at DESC LIMIT 1",
+        "SELECT id,preview_text,state FROM telegram_publications WHERE patch_version_id=? ORDER BY created_at DESC LIMIT 1",
     )
     .bind(version_id)
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut **tx)
     .await
     .map_err(|_| "查询发布预览失败".to_owned())?
     {
@@ -513,10 +531,10 @@ pub async fn ensure_publication(
         "SELECT v.id,v.version,v.applies_to,v.source_url,p.canonical_name,p.group_name,p.patch_type,p.summary,
                 COALESCE(w.chinese_title,w.original_title,w.english_title,p.canonical_name) AS work_title
          FROM patch_versions v JOIN patch_projects p ON p.id=v.project_id
-         LEFT JOIN works w ON w.id=p.work_id WHERE v.id=?",
+         LEFT JOIN works w ON w.id=p.work_id WHERE v.id=? AND v.visible=1 AND p.status IN ('approved','archived')",
     )
     .bind(version_id)
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut **tx)
     .await
     .map_err(|_| "读取补丁版本失败".to_owned())?
     .ok_or_else(|| "补丁版本不存在".to_owned())?;
@@ -544,7 +562,7 @@ pub async fn ensure_publication(
     .bind(archive_id)
     .bind(&chat_id)
     .bind(&text)
-    .execute(&state.db)
+    .execute(&mut **tx)
     .await
     .map_err(|_| "创建发布预览失败".to_owned())?;
     Ok(json!({"id": id, "text": text, "state": "preview", "existing": false}))
@@ -559,15 +577,17 @@ pub fn compose_preview(
     summary: Option<&str>,
     source_url: &str,
 ) -> String {
-    let mut body = format!("<b>{}</b>", html_escape(work_title));
+    let one_line = |s: &str| html_escape(&s.split_whitespace().collect::<Vec<_>>().join(" "));
+    let mut body = format!(
+        "<b>【{}】{}</b>",
+        one_line(group_name.unwrap_or("未知汉化组")),
+        one_line(work_title)
+    );
     if let Some(version) = version {
         body.push_str(&format!("\n版本：{}", html_escape(version)));
     }
     if let Some(applies_to) = applies_to {
         body.push_str(&format!("\n适用版本：{}", html_escape(applies_to)));
-    }
-    if let Some(group) = group_name {
-        body.push_str(&format!("\n汉化组：{}", html_escape(group)));
     }
     if let Some(patch_type) = patch_type {
         body.push_str(&format!("\n类型：{}", html_escape(patch_type)));
@@ -626,7 +646,7 @@ pub async fn publish(state: &AppState, publication_id: &str) -> Result<Value, St
         "SELECT tp.id,tp.patch_version_id,tp.archive_id,tp.chat_id,tp.preview_text,tp.state,
                 v.project_id,p.status AS project_status
          FROM telegram_publications tp
-         JOIN patch_versions v ON v.id=tp.patch_version_id
+         JOIN patch_versions v ON v.id=tp.patch_version_id AND v.visible=1
          JOIN patch_projects p ON p.id=v.project_id WHERE tp.id=?",
     )
     .bind(publication_id)
@@ -641,7 +661,10 @@ pub async fn publish(state: &AppState, publication_id: &str) -> Result<Value, St
     if state_name != "preview" {
         return Err("发布记录不在可发送状态".into());
     }
-    if row.get::<String, _>("project_status") != "approved" {
+    if !matches!(
+        row.get::<&str, _>("project_status"),
+        "approved" | "archived"
+    ) {
         return Err("补丁项目尚未审核通过，不能发布".into());
     }
     if let Some(archive_id) = row.get::<Option<String>, _>("archive_id") {
@@ -657,7 +680,7 @@ pub async fn publish(state: &AppState, publication_id: &str) -> Result<Value, St
     }
 
     let claimed = sqlx::query(
-        "UPDATE telegram_publications SET state='sending' WHERE id=? AND state='preview'",
+        "UPDATE telegram_publications SET state='sending' WHERE id=? AND state='preview' AND NOT EXISTS(SELECT 1 FROM telegram_publications other WHERE other.patch_version_id=telegram_publications.patch_version_id AND other.state IN ('sending','published'))",
     )
     .bind(publication_id)
     .execute(&state.db)
@@ -786,96 +809,8 @@ pub async fn publish_legacy(state: &AppState, id: &str) -> Result<Value, String>
     {
         return publish(state, id).await;
     }
-    let version_id: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM patch_versions WHERE id=? OR project_id=? ORDER BY created_at DESC LIMIT 1",
-    )
-    .bind(id)
-    .bind(id)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|_| "解析补丁版本失败".to_owned())?;
-    let Some(version_id) = version_id else {
-        return Err("补丁不存在".into());
-    };
-    let archive_id: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM archives WHERE patch_version_id=? AND state IN ('approved','archived') ORDER BY created_at DESC LIMIT 1",
-    )
-    .bind(&version_id)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|_| "查询归档失败".to_owned())?;
-    let publication = ensure_publication(state, &version_id, archive_id.as_deref()).await?;
-    let publication_id = publication
-        .get("id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "创建发布预览失败".to_owned())?;
-    publish(state, publication_id).await
-}
-
-/// 仅当用户显式开启自动策略、来源全部可信、且方案通过确定性校验时才自动批准。
-pub async fn maybe_auto_publish(state: &AppState, task_id: &str) {
-    if !state.cfg.agent.auto_publish || state.cfg.publish_mode != "automatic" {
-        return;
-    }
-    let review = sqlx::query(
-        "SELECT r.id,r.plan_json FROM agent_reviews r JOIN agent_tasks t ON t.id=r.task_id
-         WHERE r.task_id=? AND r.state='pending' LIMIT 1",
-    )
-    .bind(task_id)
-    .fetch_optional(&state.db)
-    .await;
-    let Ok(Some(review)) = review else {
-        return;
-    };
-    let review_id: String = review.get("id");
-    let snapshot: Value =
-        serde_json::from_str(&review.get::<String, _>("plan_json")).unwrap_or(Value::Null);
-    let confidence = snapshot
-        .pointer("/normalized/confidence")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    if confidence < 0.9 {
-        return;
-    }
-    let evidence_ids = snapshot
-        .get("evidence_ids")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if evidence_ids.is_empty() {
-        return;
-    }
-    let trusted = state.cfg.trusted_source_kinds.clone();
-    for evidence_id in evidence_ids.iter().filter_map(Value::as_str) {
-        let kind: Option<String> = sqlx::query_scalar(
-            "SELECT s.kind FROM evidence e JOIN sources s ON s.id=e.source_id WHERE e.id=?",
-        )
-        .bind(evidence_id)
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten();
-        match kind {
-            Some(kind) if trusted.contains(&kind) => {}
-            _ => return,
-        }
-    }
-    let decision = ReviewDecisionInput {
-        corrections: Value::Null,
-        instructions: None,
-        reviewer: Some("auto-policy".into()),
-    };
-    match decide(state, &review_id, true, decision).await {
-        Ok(result) => {
-            if let Some(publication_id) = result.pointer("/publication/id").and_then(Value::as_str)
-            {
-                if let Err(error) = publish(state, publication_id).await {
-                    warn!(task_id, "自动发布未完成，保留预览：{error}");
-                }
-            }
-        }
-        Err(error) => warn!(task_id, "自动审核失败：{error}"),
-    }
+    let publication_id:String=sqlx::query_scalar("SELECT tp.id FROM telegram_publications tp JOIN patch_versions v ON tp.patch_version_id=v.id WHERE (v.id=? OR v.project_id=?) AND v.visible=1 ORDER BY v.created_at DESC,v.rowid DESC LIMIT 1").bind(id).bind(id).fetch_optional(&state.db).await.map_err(|_|"查询发布记录失败")?.ok_or("没有已审核的发布预览")?;
+    publish(state, &publication_id).await
 }
 
 fn html_escape(input: &str) -> String {

@@ -66,55 +66,72 @@ pub async fn download(state: &AppState, args: &Value) -> ToolOutcome {
             return ToolOutcome::fail_details("download_failed", "下载请求失败", true, Value::Null)
         }
     };
-    let response = match response.error_for_status() {
-        Ok(response) => response,
-        Err(_) => return ToolOutcome::fail("download_failed", "下载地址返回错误状态"),
+    let (written, hash) = match save_download(response, &destination, max_bytes).await {
+        Ok(value) => value,
+        Err(error) => return error,
     };
+    ToolOutcome::ok(json!({
+        "url": final_url.as_str(),"path":destination.display().to_string(),"storage_path":relative,
+        "file_name":destination.file_name().map(|n| n.to_string_lossy().to_string()),
+        "size_bytes": written,"sha256":hash,"executed":false,
+    }))
+    .with_evidence(vec![EvidenceRef::file(relative, hash)])
+}
+
+async fn save_download(
+    response: reqwest::Response,
+    destination: &Path,
+    max_bytes: usize,
+) -> Result<(usize, String), ToolOutcome> {
+    if response.status() != reqwest::StatusCode::OK
+        || response
+            .headers()
+            .contains_key(reqwest::header::CONTENT_RANGE)
+    {
+        return Err(ToolOutcome::fail("download_failed", "未返回完整文件"));
+    }
+    let expected = response.content_length();
     if response
         .content_length()
         .is_some_and(|length| length > max_bytes as u64)
     {
-        return ToolOutcome::fail(
+        return Err(ToolOutcome::fail(
             "download_too_large",
             format!("文件超过 {} 字节限制", max_bytes),
-        );
+        ));
     }
     let mut stream = response;
     let mut hasher = Sha256::new();
     let mut written = 0usize;
-    let mut file = match File::create(&destination) {
-        Ok(file) => file,
-        Err(_) => return ToolOutcome::fail("sandbox_write_failed", "无法写入沙箱文件"),
-    };
-    while let Ok(Some(chunk)) = stream.chunk().await {
+    let write_error =
+        |_: std::io::Error| ToolOutcome::fail("sandbox_write_failed", "写入沙箱文件失败");
+    let parent = destination
+        .parent()
+        .ok_or_else(|| ToolOutcome::fail("invalid_path", "目标路径无效"))?;
+    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(write_error)?;
+    while let Some(chunk) = stream.chunk().await.map_err(|_| {
+        ToolOutcome::fail_details("download_interrupted", "下载流中断", true, Value::Null)
+    })? {
         if written.saturating_add(chunk.len()) > max_bytes {
-            let _ = std::fs::remove_file(&destination);
-            return ToolOutcome::fail(
+            return Err(ToolOutcome::fail(
                 "download_too_large",
                 format!("文件超过 {} 字节限制", max_bytes),
-            );
+            ));
         }
         hasher.update(&chunk);
-        if file.write_all(&chunk).is_err() {
-            let _ = std::fs::remove_file(&destination);
-            return ToolOutcome::fail("sandbox_write_failed", "写入沙箱文件失败");
-        }
+        file.write_all(&chunk).map_err(write_error)?;
         written += chunk.len();
     }
-    if file.flush().is_err() {
-        return ToolOutcome::fail("sandbox_write_failed", "刷新沙箱文件失败");
+    if written == 0 || expected.is_some_and(|len| len != written as u64) {
+        return Err(ToolOutcome::fail(
+            "download_incomplete",
+            "下载文件为空或长度不符",
+        ));
     }
-    let hash = format!("{:x}", hasher.finalize());
-    ToolOutcome::ok(json!({
-        "url": final_url.as_str(),
-        "path": destination.display().to_string(),
-        "storage_path": relative,
-        "file_name": destination.file_name().map(|n| n.to_string_lossy().to_string()),
-        "size_bytes": written,
-        "sha256": hash,
-        "executed": false,
-    }))
-    .with_evidence(vec![EvidenceRef::file(relative, hash)])
+    file.flush().map_err(write_error)?;
+    file.persist_noclobber(destination)
+        .map_err(|e| write_error(e.error))?;
+    Ok((written, format!("{:x}", hasher.finalize())))
 }
 
 pub async fn inspect(state: &AppState, args: &Value) -> ToolOutcome {
@@ -688,6 +705,38 @@ fn truncate(value: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn interrupted_download_never_commits_partial_bytes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\nabc")
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap();
+        let outcome = save_download(response, &dir.path().join("a.zip"), 1024)
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert_eq!(outcome.error_code(), Some("download_interrupted"));
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
 
     #[test]
     fn entry_path_safety_rejects_traversal() {

@@ -147,7 +147,7 @@ async fn games(
     Query(query): Query<SearchQuery>,
 ) -> Result<Json<Vec<GameView>>, Response> {
     let columns = "w.id, w.original_title, w.chinese_title, w.english_title, w.cover_url, w.developer, w.release_date, w.vndb_id, w.aliases_json, count(p.id) AS patch_count";
-    let join = "FROM works w LEFT JOIN patch_projects p ON p.work_id=w.id AND p.status IN ('approved','archived')";
+    let join = "FROM works w JOIN patch_projects p ON p.work_id=w.id AND p.status IN ('approved','archived')";
     let rows = if let Some(q) = query.q.as_deref().filter(|v| !v.trim().is_empty()) {
         if q.len() > 200 {
             return Err(api_error(StatusCode::BAD_REQUEST, "搜索词不能超过 200 个字节"));
@@ -211,10 +211,10 @@ async fn patches(
 ) -> Result<Json<Vec<PatchView>>, Response> {
     let base = "SELECT p.id,p.work_id,p.canonical_name,p.group_name,p.patch_type,p.summary,p.status,p.created_at,
                 COALESCE(w.chinese_title,w.original_title,w.english_title,p.canonical_name) AS game_title,
-                (SELECT v.version FROM patch_versions v WHERE v.project_id=p.id ORDER BY v.created_at DESC LIMIT 1) AS version,
-                (SELECT v.applies_to FROM patch_versions v WHERE v.project_id=p.id ORDER BY v.created_at DESC LIMIT 1) AS applies_to,
-                (SELECT v.source_url FROM patch_versions v WHERE v.project_id=p.id ORDER BY v.created_at DESC LIMIT 1) AS source_url,
-                (SELECT max(tp.published_at) FROM telegram_publications tp JOIN patch_versions v ON v.id=tp.patch_version_id WHERE v.project_id=p.id AND tp.state='published') AS published_at
+                (SELECT v.version FROM patch_versions v WHERE v.project_id=p.id AND v.visible=1 ORDER BY v.created_at DESC,v.rowid DESC LIMIT 1) AS version,
+                (SELECT v.applies_to FROM patch_versions v WHERE v.project_id=p.id AND v.visible=1 ORDER BY v.created_at DESC,v.rowid DESC LIMIT 1) AS applies_to,
+                (SELECT v.source_url FROM patch_versions v WHERE v.project_id=p.id AND v.visible=1 ORDER BY v.created_at DESC,v.rowid DESC LIMIT 1) AS source_url,
+                (SELECT max(tp.published_at) FROM telegram_publications tp JOIN patch_versions v ON v.id=tp.patch_version_id WHERE v.project_id=p.id AND v.visible=1 AND tp.state='published') AS published_at
                 FROM patch_projects p LEFT JOIN works w ON w.id=p.work_id
                 WHERE p.status IN ('approved','archived')";
     let rows = if let Some(q) = query.q.as_deref().filter(|v| !v.trim().is_empty()) {
@@ -365,7 +365,7 @@ async fn stats(State(state): State<AppState>) -> Result<Json<Value>, Response> {
             "SELECT count(*) FROM patch_projects WHERE status IN ('approved','archived')"
         )
         .fetch_one(&state.db),
-        sqlx::query_scalar("SELECT count(*) FROM agent_reviews WHERE state='pending'")
+        sqlx::query_scalar("SELECT count(*) FROM agent_reviews r JOIN agent_tasks t ON t.id=r.task_id WHERE r.state='pending' AND t.state='waiting_review'")
             .fetch_one(&state.db),
         sqlx::query_scalar("SELECT count(*) FROM sources WHERE enabled=1").fetch_one(&state.db),
         sqlx::query_scalar("SELECT count(*) FROM telegram_publications WHERE state='published'")
@@ -900,7 +900,7 @@ async fn agent_config(State(state): State<AppState>) -> Json<Value> {
         "token_budget": agent.token_budget,
         "max_seconds": agent.max_seconds,
         "max_parallel": agent.max_parallel,
-        "auto_publish": agent.auto_publish,
+        "auto_publish": false,"auto_publish_requested":agent.auto_publish,
         "trusted_source_kinds": state.cfg.trusted_source_kinds,
         "opencode": {
             "server_url": agent.opencode.server_url,
