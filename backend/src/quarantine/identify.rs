@@ -3,9 +3,16 @@ use serde_json::{json, Value};
 use unicode_normalization::UnicodeNormalization;
 
 pub fn safe_entry_path(name: &str) -> bool {
+    // Japanese titles often contain full-width punctuation. Preserve it as data.
+    // Check the normalized form for traversal, drive paths and device names too.
     let normalized = name.nfkc().collect::<String>();
     let normalized = normalized.strip_suffix('/').unwrap_or(&normalized);
     name.len() <= 2048
+        && !name.contains(['\\', ':', '*', '?', '"', '<', '>', '|'])
+        && name
+            .split('/')
+            .all(|part| part.encode_utf16().count() <= 255)
+        && normalized.split('/').count() <= 64
         && normalized.split('/').all(|part| {
             let stem = part
                 .split('.')
@@ -14,9 +21,10 @@ pub fn safe_entry_path(name: &str) -> bool {
                 .trim()
                 .to_ascii_uppercase();
             !part.is_empty()
-                && part.len() <= 255
                 && !part.ends_with([' ', '.'])
-                && !part.contains(['\\', ':', '*', '?', '"', '<', '>', '|'])
+                && !part.contains('\\')
+                && !(part.as_bytes().get(1) == Some(&b':')
+                    && part.as_bytes()[0].is_ascii_alphabetic())
                 && !part.chars().any(|c| {
                     c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
                 })
@@ -55,6 +63,34 @@ pub fn archive(b: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// Remove explicit credential declarations before sending untrusted prose to a model.
+pub fn redact(text: &str) -> String {
+    static MARKER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)(密码|密碼|解压码|解壓碼|password|passphrase|パスワード|解凍パス|\b(?:pwd|pass|token|credential|api[_-]?key|secret)["']?\s*[:=：])"#).unwrap()
+    });
+    if !MARKER.is_match(text) {
+        return text.into();
+    }
+    let mut next = false;
+    text.lines()
+        .map(|line| {
+            let matched = MARKER.is_match(line);
+            let hide = next || matched;
+            if matched {
+                next = line.trim_end().ends_with([':', '：', '='])
+                    || line.trim().chars().count() <= 10;
+            } else if !line.trim().is_empty() {
+                next = false;
+            }
+            if hide {
+                "[凭据行已隐藏]"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 fn text(bytes: &[u8]) -> Value {
     use encoding_rs::*;
     let (encoding, skip, confidence) = if let Some((enc, n)) = Encoding::for_bom(bytes) {
@@ -103,29 +139,8 @@ fn text(bytes: &[u8]) -> Value {
     .filter(|k| lower.contains(k))
     .collect::<Vec<_>>();
     // Keep bytes in the immutable object. Do not echo lines advertising credentials.
-    let preview = decoded
-        .lines()
-        .map(|line| {
-            if [
-                "密码",
-                "密碼",
-                "解压码",
-                "password",
-                "passphrase",
-                "パスワード",
-                "token=",
-            ]
-            .iter()
-            .any(|key| line.to_lowercase().contains(key))
-            {
-                "[凭据行已隐藏]"
-            } else {
-                line
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    json!({"encoding":encoding.name(),"confidence":if errors{"lossy"}else{confidence},"preview":preview.chars().take(8192).collect::<String>(),"dependencies":deps,"untrusted":true})
+    let preview = redact(&decoded);
+    json!({"encoding":encoding.name(),"confidence":if errors{"lossy"}else{confidence},"preview":preview.chars().take(8192).collect::<String>(),"redacted":preview!=decoded,"dependencies":deps,"untrusted":true})
 }
 
 fn find(b: &[u8], pattern: &[u8]) -> Option<usize> {
@@ -217,6 +232,11 @@ pub fn classify(name: &str, b: &[u8], size: u64) -> (String, Value, bool) {
             | "vbe"
             | "jse"
             | "psm1"
+            | "tjs"
+            | "pif"
+            | "msp"
+            | "cpl"
+            | "chm"
             | "appimage"
     );
     let kind = if let Some(fmt) = archive(b) {
@@ -307,6 +327,9 @@ pub fn classify(name: &str, b: &[u8], size: u64) -> (String, Value, bool) {
         } else {
             let n = b.len().min(65536);
             meta["text"] = text(&b[..n]);
+            if meta["text"]["redacted"] == true {
+                meta["sensitive"] = json!(true);
+            }
             meta["text"]["truncated"] = json!(
                 size > n as u64
                     || meta["text"]["preview"]
@@ -319,5 +342,25 @@ pub fn classify(name: &str, b: &[u8], size: u64) -> (String, Value, bool) {
         }
     }
     meta["active"] = json!(active);
+    let mut risks = Vec::new();
+    if active {
+        risks.push("active_content");
+    }
+    if b.starts_with(b"MZ") && !matches!(ext, "exe" | "dll" | "sys" | "ocx" | "scr" | "cpl") {
+        risks.push("disguised_pe");
+    }
+    if kind == "sfx" {
+        risks.push("self_extracting");
+    }
+    if meta["pe"]["installer_hint"].is_string() || kind == "ole_installer" {
+        risks.push("installer");
+    }
+    if lower.ends_with(".txt.exe") || lower.ends_with(".jpg.exe") || lower.ends_with(".png.scr") {
+        risks.push("double_extension");
+    }
+    if matches!(kind, "unknown_archive" | "unknown") {
+        risks.push("unknown_format");
+    }
+    meta["risks"] = json!(risks);
     (kind.into(), meta, active)
 }

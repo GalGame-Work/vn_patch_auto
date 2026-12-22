@@ -713,7 +713,7 @@ impl<'a> ToolGateway<'a> {
 
         let started = Instant::now();
         let cache_hit = cached.is_some();
-        let outcome = if let Some(mut result) = cached {
+        let mut outcome = if let Some(mut result) = cached {
             result.warnings.push("命中幂等缓存，未重复执行".into());
             result
         } else if name == "plan.submit" {
@@ -726,6 +726,9 @@ impl<'a> ToolGateway<'a> {
         } else {
             execute(self.state, self.task_id, self.run_id, name, &args).await
         };
+        if name != "skill.load" {
+            redact_text(&mut outcome.data);
+        }
         let duration = started.elapsed().as_millis() as u64;
 
         let audit=async {
@@ -841,6 +844,25 @@ pub fn opt_i64(args: &Value, key: &str, default: i64, min: i64, max: i64) -> i64
         .clamp(min, max)
 }
 
+pub fn redact_text(v: &mut Value) {
+    match v {
+        Value::String(t) => *t = crate::quarantine::identify::redact(t),
+        Value::Object(m) => {
+            for (k, obj) in m {
+                if matches!(
+                    k.to_lowercase().as_str(),
+                    "password" | "credential" | "passphrase" | "api_key" | "token" | "secret"
+                ) {
+                    *obj = Value::Null;
+                } else {
+                    redact_text(obj);
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(redact_text),
+        _ => (),
+    }
+}
 fn sensitive_field(v: &Value) -> bool {
     match v {
         Value::Object(m) => m.iter().any(|(k, v)| {

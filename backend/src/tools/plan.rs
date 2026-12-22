@@ -123,6 +123,17 @@ async fn submit_inner(
         .await
         .map_err(|e| ToolOutcome::fail("artifact_blocked", e.to_string()))?;
     validate_plan(&plan)?;
+    let mut measured: Vec<_> = plan
+        .archives
+        .iter()
+        .filter_map(|a| a.sha256.as_deref())
+        .collect();
+    measured.sort_unstable();
+    plan.version.content_hash = if measured.len() == 1 {
+        measured[0].to_owned()
+    } else {
+        super::sha256_hex(measured.join("\n").as_bytes())
+    };
     let signal_title = plan.project.canonical_name.clone();
     let signal_text = format!(
         "{}\n{}\n{}",

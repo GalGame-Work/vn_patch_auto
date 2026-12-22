@@ -65,10 +65,24 @@ pub async fn check(
             }
         }
         ensure!(report["entry_count"] == count, "清单条数发生变化");
+        let volumes: Vec<String> = serde_json::from_value(report["volumes"].clone())?;
+        ensure!(
+            !volumes.is_empty() && volumes.iter().all(|v| expected.contains(v)),
+            "原始分卷记录发生变化"
+        );
     }
     ensure!(expected == submitted, "必须提交整组分卷");
     for id in groups {
-        let blocked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM artifacts a WHERE a.analysis_id=? AND (a.review IN ('hold','reject') OR (a.storage_path IS NOT NULL AND NOT EXISTS(SELECT 1 FROM scan_jobs j JOIN scan_reports r ON j.report_id=r.id WHERE j.provider='vt' AND j.state='done' AND j.sha256=a.sha256 AND r.provider=j.provider AND r.sha256=a.sha256 AND r.verdict='no_detection' AND r.expires>unixepoch() AND json_extract(r.raw,'$.sha256')=a.sha256))))").bind(id).fetch_one(&mut *db).await?;
+        let blocked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM artifacts a WHERE a.analysis_id=? AND (
+            a.review IN ('hold','reject') OR (a.storage_path IS NOT NULL AND (
+                a.permission='none' OR a.requested=0 OR EXISTS(
+                    SELECT 1 FROM artifacts b WHERE b.task_id=a.task_id AND b.sha256=a.sha256 AND b.review IN ('hold','reject')
+                ) OR NOT EXISTS(
+                    SELECT 1 FROM scan_jobs j JOIN scan_reports r ON j.report_id=r.id WHERE j.provider='vt'
+                    AND j.state='done' AND j.sha256=a.sha256 AND r.provider=j.provider AND r.sha256=a.sha256
+                    AND r.verdict='no_detection' AND r.expires>unixepoch() AND json_extract(r.raw,'$.sha256')=a.sha256
+                )
+            ))))").bind(id).fetch_one(&mut *db).await?;
         ensure!(!blocked, "扫描缺失、过期、异常或复核阻止放行，仅可人工调查");
     }
     Ok(paths)

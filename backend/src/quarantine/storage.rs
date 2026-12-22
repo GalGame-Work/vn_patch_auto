@@ -138,6 +138,7 @@ pub struct Job {
     pub objects: Vec<Object>,
     pub roots: Vec<String>,
     pub progress: u64,
+    pub metadata_bytes: usize,
     pub reserved: u64,
     pub report: Value,
 }
@@ -252,12 +253,19 @@ impl Job {
                         .to_owned();
                     name = path.rsplit('/').next().unwrap_or_default().to_string();
                     source = format!("nas:{}/{}", self.req["root"], path);
+                    ensure!(
+                        std::path::Path::new(&path)
+                            .components()
+                            .all(|c| matches!(c, std::path::Component::Normal(_))),
+                        "仅允许根目录内相对路径"
+                    );
+                    let origin = (root.clone(), path.clone());
                     let f =
                         tokio::task::spawn_blocking(move || open_beneath(&root, &path)).await??;
                     let meta = f.metadata()?;
                     let len = meta.len();
                     ensure!(meta.nlink() == 1, "拒绝 NAS 硬链接");
-                    src = Some((f.try_clone()?, meta));
+                    src = Some((origin, meta));
                     (Box::new(tokio::fs::File::from_std(f)), Some(len))
                 }
                 "download" => {
@@ -303,7 +311,7 @@ impl Job {
                 _ => bail!("无效的接收方式"),
             };
         ensure!(
-            name.len() <= 1024 && !name.is_empty() && !name.chars().any(char::is_control),
+            !name.contains('/') && identify::safe_entry_path(&name),
             "文件名无效"
         );
         if let Some(n) = expected {
@@ -328,7 +336,8 @@ impl Job {
             self.progress != 0 && expected.is_none_or(|len| len == self.progress),
             "文件为空或长度不符"
         );
-        if let Some((file, meta)) = src {
+        if let Some(((root, path), meta)) = src {
+            let file = tokio::task::spawn_blocking(move || open_beneath(&root, &path)).await??;
             ensure!(same(&file.metadata()?, &meta), "源文件接收期间发生变化");
         }
         out.finish(&mut obj).await?;
@@ -341,9 +350,16 @@ impl Job {
     }
     async fn commit(&mut self) -> Result<()> {
         let mut tx = self.state.db.begin_with("BEGIN IMMEDIATE").await?;
-        ensure!(sqlx::query("UPDATE artifact_jobs SET state='complete',progress=?,reserved=0,result=?,updated_at=unixepoch() WHERE id=? AND state='running' AND (run_id IS NULL OR EXISTS(SELECT 1 FROM agent_tasks t WHERE t.id=artifact_jobs.task_id AND t.state='running' AND t.run_id=artifact_jobs.run_id))").bind(self.progress as i64).bind(self.report.to_string()).bind(&self.id).execute(&mut *tx).await?.rows_affected()==1,"任务已中止");
+        let changed=sqlx::query("UPDATE artifact_jobs SET state='complete',progress=?,reserved=0,result=?,updated_at=unixepoch()
+             WHERE id=? AND state='running' AND EXISTS(SELECT 1 FROM agent_tasks t WHERE t.id=artifact_jobs.task_id
+             AND t.state NOT IN ('cancelled','rejected','succeeded') AND (artifact_jobs.run_id IS NULL OR (t.state='running' AND t.run_id=artifact_jobs.run_id)))")
+            .bind(self.progress as i64).bind(self.report.to_string()).bind(&self.id).execute(&mut *tx).await?;
+        ensure!(changed.rows_affected() == 1, "任务已中止");
         for id in &self.roots {
-            ensure!(sqlx::query("UPDATE artifacts SET analysis_id=? WHERE id=? AND task_id=? AND analysis_id IS NULL").bind(&self.id).bind(id).bind(&self.task).execute(&mut *tx).await?.rows_affected()==1,"已分析或发生并发冲突");
+            let row=sqlx::query("UPDATE artifacts SET analysis_id=? WHERE id=? AND task_id=? AND (analysis_id IS NULL OR EXISTS(
+                SELECT 1 FROM artifact_jobs j WHERE j.id=artifacts.analysis_id AND json_extract(j.result,'$.complete')=0
+                AND json_extract(j.result,'$.volumes')=?))").bind(&self.id).bind(id).bind(&self.task).bind(serde_json::to_string(&self.roots)?).execute(&mut *tx).await?;
+            ensure!(row.rows_affected() == 1, "已分析或发生并发冲突");
         }
         for o in &self.objects {
             sqlx::query("INSERT INTO artifacts(id,task_id,job_id,parent_id,depth,original_name,storage_path,source,size_bytes,sha256,kind,metadata,analysis_id,required) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(&o.id).bind(&self.task).bind(&self.id).bind(&o.parent).bind(o.depth as i64).bind(&o.name).bind(&o.path).bind(&o.source).bind(o.size as i64).bind(&o.hash).bind(&o.kind).bind(o.meta.to_string()).bind((self.op=="inspect").then_some(&self.id)).bind(o.required).execute(&mut *tx).await?;
@@ -365,7 +381,7 @@ pub async fn start(
     task: &str,
     run: Option<&str>,
     op: &str,
-    req: Value,
+    mut req: Value,
     body: Option<axum::body::Body>,
     secret: Zeroizing<String>,
 ) -> Result<(String, tokio::task::JoinHandle<Result<Value>>)> {
@@ -376,6 +392,30 @@ pub async fn start(
         "操作无效"
     );
     ensure!(req.to_string().len() <= 65536, "请求过大");
+    if op == "download" {
+        let mut url = net::validate_public_link(req["url"].as_str().unwrap_or_default())
+            .map_err(anyhow::Error::msg)?;
+        url.set_fragment(None);
+        ensure!(
+            !url.query_pairs().any(|(k, _)| matches!(
+                k.to_ascii_lowercase().as_str(),
+                "password"
+                    | "passphrase"
+                    | "credential"
+                    | "token"
+                    | "key"
+                    | "apikey"
+                    | "api_key"
+                    | "access_token"
+                    | "signature"
+                    | "x-amz-signature"
+                    | "sig"
+                    | "pwd"
+            )),
+            "只接收不含凭据的公开地址"
+        );
+        req["url"] = json!(url.as_str());
+    }
     ensure!(sqlx::query("INSERT INTO artifact_jobs(id,task_id,run_id,operation,request,state) SELECT ?,id,?,?,?,'queued' FROM agent_tasks WHERE id=? AND state NOT IN ('cancelled','rejected','succeeded') AND (? IS NULL OR (run_id=? AND state='running'))").bind(&id).bind(run).bind(op).bind(req.to_string()).bind(task).bind(run).bind(run).execute(&s.db).await?.rows_affected()==1,"任务不存在或已结束");
     Ok((id.clone(), launch(s.clone(), id, body, secret)))
 }
@@ -404,6 +444,7 @@ pub fn launch(
             objects: vec![],
             roots: vec![],
             progress: 0,
+            metadata_bytes: 0,
             reserved: 0,
             report: json!({}),
         };
@@ -421,7 +462,7 @@ pub fn launch(
         let stop = async {
             loop {
                 tokio::time::sleep(Duration::from_millis(250)).await;
-                let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM artifact_jobs j JOIN agent_tasks t ON t.id=j.task_id WHERE j.id=? AND j.state='running' AND (j.run_id IS NULL OR (t.state='running' AND j.run_id=t.run_id)))").bind(&id).fetch_one(&s.db).await?;
+                let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM artifact_jobs j JOIN agent_tasks t ON t.id=j.task_id WHERE j.id=? AND j.state='running' AND t.state NOT IN ('cancelled','rejected','succeeded') AND (j.run_id IS NULL OR (t.state='running' AND j.run_id=t.run_id)))").bind(&id).fetch_one(&s.db).await?;
                 if !active {
                     bail!("任务已暂停或取消")
                 }
@@ -434,7 +475,15 @@ pub fn launch(
         };
         if let Err(err) = res {
             let message = err.to_string();
-            let _ = tokio::fs::remove_dir_all(&dir).await;
+            if dir
+                .parent()
+                .is_some_and(|p| p.canonicalize().is_ok_and(|v| v == p))
+                && dir.is_dir()
+            {
+                tokio::fs::remove_dir_all(&dir)
+                    .await
+                    .context("临时目录清理失败，保留配额等待重启清理")?;
+            }
             let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
             sqlx::query("UPDATE artifact_jobs SET state=CASE state WHEN 'pausing' THEN 'paused' WHEN 'cancelling' THEN 'cancelled' ELSE 'failed' END,error=?,progress=?,result=?,reserved=0,updated_at=unixepoch() WHERE id=?").bind(&message).bind(j.progress as i64).bind(j.report.to_string()).bind(&id).execute(&mut *tx).await?;
             journal::append_event(

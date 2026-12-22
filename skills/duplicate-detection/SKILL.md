@@ -2,7 +2,7 @@
 name: duplicate-detection
 description: 判断补丁是否已归档、是重复转载还是新版本
 when_to_use: 下载归档前后、准备提交 plan.submit 前
-version: 2
+version: 3
 ---
 
 # 重复检测
@@ -10,7 +10,7 @@ version: 2
 ## 四类身份
 1. **来源记录哈希**：证据标题 + 正文的 SHA-256，用于发现同文转载。
 2. **归档文件 SHA-256**：压缩包字节哈希，用于发现同一文件换名转载。
-3. **解包内容指纹**：条目路径 + 大小的摘要，用于发现重新打包的同一补丁。
+3. **解包内容指纹**取自 `archive.manifest` 中的 `manifest.fingerprint`，按普通文件的路径、大小、实测 SHA-256 排序计算。传给 `duplicate.check` 的 `fingerprint` 仅用于召回重新打包候选。嵌套关系、版本和署名仍需逐项核对。
 4. **逻辑补丁身份**：作品 + 项目 + 版本 + 内容哈希，用于决定这是新版本还是重复。
 
 ## 步骤

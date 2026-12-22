@@ -114,7 +114,11 @@ async fn info(s: &AppState, task: &str, id: &str, admin: bool) -> Result<Value> 
     if let Some(analysis) = row.get::<Option<&str>, _>("analysis_id") {
         data["analysis_id"] = json!(analysis);
         data["manifest"] = serde_json::from_str(row.get("result"))?;
-        let (all,needed,ok,checked):(i64,i64,i64,i64)=sqlx::query_as("SELECT count(*),coalesce(sum(a.required),0),count(*) FILTER(WHERE a.required=1 AND r.verdict='no_detection' AND r.expires>unixepoch() AND j.state='done'),count(*) FILTER(WHERE r.expires>unixepoch() AND j.state='done') FROM artifacts a LEFT JOIN scan_jobs j ON j.sha256=a.sha256 AND j.provider='vt' LEFT JOIN scan_reports r ON r.id=j.report_id WHERE a.analysis_id=? AND a.sha256 IS NOT NULL").bind(analysis).fetch_one(&s.db).await?;
+        let (all,needed,ok,checked):(i64,i64,i64,i64)=sqlx::query_as("SELECT count(*),coalesce(sum(a.required),0),
+            count(*) FILTER(WHERE a.required=1 AND r.verdict='no_detection'),count(r.id) FROM artifacts a
+            LEFT JOIN scan_jobs j ON j.sha256=a.sha256 AND j.provider='vt' AND j.state='done' AND a.permission!='none' AND a.requested=1
+            LEFT JOIN scan_reports r ON r.id=j.report_id AND r.sha256=a.sha256 AND r.provider=j.provider AND r.expires>unixepoch()
+            WHERE a.analysis_id=? AND a.sha256 IS NOT NULL").bind(analysis).fetch_one(&s.db).await?;
         data["coverage"] = json!({"files":all,"required":needed,"no_detection":ok,"scanned":checked,"status":if checked==0{"not_scanned"}else if checked<all{"partial"}else{"complete"}});
     }
     data["scan"] = scan::report(s, &o.id, admin).await?;
@@ -189,14 +193,26 @@ async fn upload(
 }
 
 async fn create(State(s): State<AppState>, Json(mut v): Json<Value>) -> Response {
-    response(async{
-    let secret=Zeroizing::new(match v["credential"].take(){Value::String(t)=>t,_=>String::new()});ensure!(secret.len()<=1024&&!secret.contains('\0'),"凭据长度或格式错误");
-    let task=v["task_id"].as_str().context("缺少任务")?;let op=v["operation"].as_str().context("缺少操作")?;
-    let args=match op {
-        "nas"=>json!({"root":v["root"],"path":v["path"]}),"inspect"=>json!({"ids":v["ids"]}),"download"=>json!({"url":v["url"],"name":v["name"]}),
-        "patch"=>json!({"action":v["action"],"target_path":v["target_path"],"patch_path":v["patch_path"],"expected_sha256":v["expected_sha256"]}),_=>anyhow::bail!("未知操作")};
-    let (id,_)=storage::start(&s,task,None,op,args,None,secret).await?;Ok(json!({"id":id}))
-}.await)
+    response(async {
+        ensure!(v.is_object(),"无效的请求");
+        let secret = Zeroizing::new(match v["credential"].take() {
+            Value::String(t)=>t,
+            Value::Null=>String::new(),
+            _=>anyhow::bail!("凭据格式错误"),
+        });
+        ensure!(secret.len()<=1024&&!secret.contains('\0'),"凭据长度或格式错误");
+        let task=v["task_id"].as_str().context("缺少任务")?;
+        let op=v["operation"].as_str().context("缺少操作")?;
+        let args=match op {
+            "nas"=>json!({"root":v["root"],"path":v["path"]}),
+            "inspect"=>json!({"ids":v["ids"]}),
+            "download"=>json!({"url":v["url"],"name":v["name"]}),
+            "patch"=>json!({"action":v["action"],"target_path":v["target_path"],"patch_path":v["patch_path"],"expected_sha256":v["expected_sha256"]}),
+            _=>anyhow::bail!("未知操作")
+        };
+        let (id,_)=storage::start(&s,task,None,op,args,None,secret).await?;
+        Ok(json!({"id":id}))
+    }.await)
 }
 async fn control(
     State(s): State<AppState>,

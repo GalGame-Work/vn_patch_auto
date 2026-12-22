@@ -360,6 +360,31 @@ async fn review_is_fenced_until_exit_and_decision_is_atomic() {
         gw.invoke("plan.submit", plan_args(&id, &path, &hash))
             .await
             .error_code(),
+        Some("artifact_blocked")
+    );
+    // The digest already has a current report. Sharing that cache still requires
+    // separate consent for every file in the second investigation.
+    for (file, digest) in sqlx::query_as::<_, (String, String)>(
+        "SELECT id,sha256 FROM artifacts WHERE task_id=? AND sha256 IS NOT NULL",
+    )
+    .bind(&task2)
+    .fetch_all(&state.db)
+    .await
+    .unwrap()
+    {
+        let result = crate::quarantine::scan::decide(
+            state,
+            &file,
+            &json!({"action":"hash","sha256":digest,"reason":"fixture"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["state"], "no_detection");
+    }
+    assert_eq!(
+        gw.invoke("plan.submit", plan_args(&id, &path, &hash))
+            .await
+            .error_code(),
         Some("duplicate_archive")
     );
     let mut update = plan;
@@ -533,6 +558,88 @@ async fn preview_failure_rolls_back_approval_and_changed_file_blocks_retry() {
             .len(),
         1
     );
+}
+
+#[tokio::test]
+async fn untrusted_manifest_and_internal_reports_cannot_bypass_review() {
+    use crate::quarantine::{gate, tests::clean_fixture};
+    let env = test_support::env(None).await;
+    let s = &env.state;
+    let id = insert_evidence(s, "补丁", "测试发布").await;
+    let t = running(s, &id, "检测门禁").await;
+    let (path, hash) = write_test_zip(s, &t, 1).await;
+    let gw = gateway(s, &t);
+    let mut plan = plan_args(&id, &path, &hash);
+    plan["archives"][0]["manifest"] = json!({"trusted":true,"verdict":"safe"});
+    plan["archives"][0]["entries"] = json!([{"path":"fake.dat","sha256":"fake"}]);
+    for state in ["queued", "timeout", "upload_uncertain"] {
+        sqlx::query("UPDATE scan_jobs SET state=? WHERE sha256!=?")
+            .bind(state)
+            .bind(&hash)
+            .execute(&s.db)
+            .await
+            .unwrap();
+        assert_eq!(
+            gw.invoke("plan.submit", plan.clone()).await.error_code(),
+            Some("artifact_blocked")
+        );
+    }
+    clean_fixture(s, &t).await;
+    sqlx::query("UPDATE scan_reports SET verdict='investigate' WHERE sha256!=?")
+        .bind(&hash)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert!(!gw.invoke("plan.submit", plan.clone()).await.ok);
+    clean_fixture(s, &t).await;
+    let result = gw.invoke("plan.submit", plan).await;
+    let rid = result.data["review_id"].as_str().unwrap();
+    engine::recover(s).await.unwrap();
+    sqlx::query("UPDATE scan_reports SET expires=0 WHERE sha256!=?")
+        .bind(&hash)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    assert!(review::decide(s, rid, true, decision()).await.is_err());
+    clean_fixture(s, &t).await;
+    let approved = review::decide(s, rid, true, decision()).await.unwrap();
+    let version = approved["version_id"].as_str().unwrap();
+    let mut db = s.db.acquire().await.unwrap();
+    let aid: String = sqlx::query_scalar("SELECT id FROM archives")
+        .fetch_one(&mut *db)
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM archive_files WHERE length(sha256)=64 AND path!='fake.dat'"
+        )
+        .fetch_one(&mut *db)
+        .await
+        .unwrap(),
+        2
+    );
+    gate::publish(s, &mut db, version, Some(&aid))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE artifacts SET review='hold' WHERE depth>0")
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    assert!(gate::publish(s, &mut db, version, Some(&aid))
+        .await
+        .is_err());
+    sqlx::query("UPDATE artifacts SET review='reviewed' WHERE depth>0")
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE scan_reports SET verdict='partial' WHERE sha256!=?")
+        .bind(hash)
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    assert!(gate::publish(s, &mut db, version, Some(&aid))
+        .await
+        .is_err());
 }
 
 #[tokio::test]

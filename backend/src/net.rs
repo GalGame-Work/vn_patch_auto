@@ -82,12 +82,13 @@ pub async fn get_public(
     user_agent: &str,
 ) -> Result<(reqwest::Response, Url), String> {
     let mut current = url.clone();
-    let original_https = current.scheme() == "https";
+    let mut require_https = current.scheme() == "https";
     for hop in 0..=MAX_REDIRECTS {
         let parsed = validate_public_link(current.as_str())?;
-        if original_https && parsed.scheme() != "https" {
+        if require_https && parsed.scheme() != "https" {
             return Err("重定向不得从 HTTPS 降级为 HTTP".into());
         }
+        require_https |= parsed.scheme() == "https";
         let host = parsed
             .host_str()
             .ok_or_else(|| "URL 缺少主机名".to_owned())?

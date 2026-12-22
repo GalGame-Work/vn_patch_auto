@@ -24,8 +24,9 @@ pub async fn build(state: &AppState, task_id: &str) -> Result<BuiltPrompt, Strin
     .ok_or_else(|| "任务不存在".to_owned())?;
     let kind: String = row.get("kind");
     let goal: String = row.get("goal");
-    let input: Value =
+    let mut input: Value =
         serde_json::from_str(row.get::<&str, _>("input_json")).unwrap_or(Value::Null);
+    crate::tools::redact_text(&mut input);
     let instructions: String = row.get("instructions");
     let cfg = &state.cfg.agent;
 
@@ -99,7 +100,7 @@ pub async fn build(state: &AppState, task_id: &str) -> Result<BuiltPrompt, Strin
     };
 
     let input_display = serde_json::to_string_pretty(&input).unwrap_or_default();
-    let user = format!(
+    let user = crate::quarantine::identify::redact(&format!(
         r#"任务类型：{kind}
 任务 ID：{task_id}
 任务目标：{goal}
@@ -115,7 +116,7 @@ pub async fn build(state: &AppState, task_id: &str) -> Result<BuiltPrompt, Strin
         } else {
             format!("\n人工追加指令：\n{instructions}\n")
         },
-    );
+    ));
 
     Ok(BuiltPrompt { system, user })
 }

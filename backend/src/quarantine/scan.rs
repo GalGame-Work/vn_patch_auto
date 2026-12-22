@@ -20,11 +20,19 @@ fn now() -> i64 {
 }
 
 pub async fn status(s: &AppState, id: &str) -> Result<String> {
-    Ok(sqlx::query_scalar("SELECT CASE WHEN a.sha256 IS NULL THEN 'directory' WHEN j.state='done' AND r.expires<=unixepoch() THEN 'expired' WHEN j.state='done' THEN r.verdict WHEN j.state IS NOT NULL THEN j.state WHEN a.requested=1 AND a.permission='none' THEN 'authorization_required' WHEN a.requested=1 THEN 'unconfigured' ELSE 'not_scanned' END FROM artifacts a LEFT JOIN scan_jobs j ON j.provider='vt' AND j.sha256=a.sha256 LEFT JOIN scan_reports r ON r.id=j.report_id WHERE a.id=?").bind(id).fetch_one(&s.db).await?)
+    Ok(sqlx::query_scalar("SELECT CASE WHEN a.sha256 IS NULL THEN 'directory'
+        WHEN a.requested=1 AND a.permission='none' THEN 'authorization_required'
+        WHEN a.permission='none' THEN 'not_scanned'
+        WHEN j.state='done' AND r.expires<=unixepoch() THEN 'expired'
+        WHEN j.state='done' THEN coalesce(r.verdict,'invalid_response')
+        WHEN j.state IS NOT NULL THEN j.state WHEN a.requested=1 THEN 'unconfigured' ELSE 'not_scanned' END
+        FROM artifacts a LEFT JOIN scan_jobs j ON j.provider='vt' AND j.sha256=a.sha256
+        LEFT JOIN scan_reports r ON r.id=j.report_id AND r.sha256=a.sha256 AND r.provider=j.provider WHERE a.id=?")
+        .bind(id).fetch_one(&s.db).await?)
 }
 pub async fn report(s: &AppState, id: &str, admin: bool) -> Result<Value> {
     let mut data = json!({"state":status(s,id).await?,"provider":"virustotal","configured":s.cfg.vt_key.is_some()});
-    if let Some(r)=sqlx::query("SELECT j.*,r.raw,r.expires,r.created_at FROM scan_jobs j JOIN artifacts a ON a.sha256=j.sha256 LEFT JOIN scan_reports r ON j.report_id=r.id WHERE j.provider='vt' AND a.id=?").bind(id).fetch_optional(&s.db).await? {
+    if let Some(r)=sqlx::query("SELECT j.*,r.raw,r.expires,r.created_at FROM scan_jobs j JOIN artifacts a ON a.sha256=j.sha256 LEFT JOIN scan_reports r ON j.report_id=r.id AND r.sha256=a.sha256 AND r.provider=j.provider WHERE j.provider='vt' AND a.id=? AND a.permission!='none'").bind(id).fetch_optional(&s.db).await? {
         data["sha256"]=json!(r.get::<String,_>("sha256"));data["stage"]=json!(r.get::<String,_>("stage"));data["attempts"]=json!(r.get::<i64,_>("attempts"));data["error"]=json!(r.get::<Option<String>,_>("error"));data["next_at"]=json!(r.get::<i64,_>("next_at"));data["analysis_id"]=json!(r.get::<Option<String>,_>("analysis_id"));
         if let Some(raw)=r.get::<Option<&str>,_>("raw"){
             let mut evidence:Value=serde_json::from_str(raw)?;
@@ -56,8 +64,11 @@ pub async fn decide(s: &AppState, id: &str, v: &Value) -> Result<Value> {
                 "必须单独确认公开上传"
             );
             if action == "public" {
-                let sensitive:bool=sqlx::query_scalar("SELECT coalesce(json_extract(metadata,'$.sensitive'),0) FROM artifacts WHERE id=?").bind(id).fetch_one(&mut *tx).await?;
-                ensure!(!sensitive, "凭据文件禁止公开送检");
+                ensure!(s.cfg.vt_key.is_some(), "未配置扫描服务");
+                let denied:bool=sqlx::query_scalar("SELECT size_bytes>? OR coalesce(json_extract(metadata,'$.sensitive'),0) OR EXISTS(
+                    SELECT 1 FROM artifacts b WHERE b.analysis_id=a.analysis_id AND json_extract(b.metadata,'$.sensitive')=1
+                ) FROM artifacts a WHERE id=?").bind(MAX as i64).bind(id).fetch_one(&mut *tx).await?;
+                ensure!(!denied, "超限或含疑似凭据，禁止公开送检");
             }
             sqlx::query("UPDATE artifacts SET permission=?,requested=0 WHERE id=?")
                 .bind(action)
@@ -115,6 +126,7 @@ struct Work {
     attempts: i64,
 }
 enum Outcome {
+    Quota,
     Report(Value),
     Next(&'static str, Option<String>),
     Stop(&'static str),
@@ -227,7 +239,7 @@ impl Provider for VirusTotal {
                     }
                     let url = checked_upload(v["data"].as_str().context("缺少上传地址")?)?;
                     if !reserve(s, 1).await? {
-                        return Ok(Outcome::Retry(60));
+                        return Ok(Outcome::Quota);
                     }
                     url.to_string()
                 } else {
@@ -237,7 +249,16 @@ impl Provider for VirusTotal {
                     return Ok(Outcome::Stop("revoked"));
                 }
                 // Public upload is a one-shot grant. A crash must not replay an ambiguous POST.
-                if sqlx::query("UPDATE artifacts SET permission='hash' WHERE id=? AND sha256=? AND permission='public' AND requested=1").bind(&w.object.id).bind(&w.hash).execute(&s.db).await?.rows_affected()!=1{return Ok(Outcome::Stop("revoked"))}
+                let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+                let changed=sqlx::query("UPDATE artifacts SET permission='hash' WHERE id=? AND sha256=? AND permission='public' AND requested=1
+                    AND EXISTS(SELECT 1 FROM agent_tasks t WHERE t.id=artifacts.task_id AND t.state NOT IN ('cancelled','rejected'))
+                    AND NOT EXISTS(SELECT 1 FROM artifacts b WHERE b.analysis_id=artifacts.analysis_id AND json_extract(b.metadata,'$.sensitive')=1)")
+                    .bind(&w.object.id).bind(&w.hash).execute(&mut *tx).await?;
+                if changed.rows_affected() != 1 {
+                    return Ok(Outcome::Stop("revoked"));
+                }
+                journal::append_event(&mut *tx, &w.task,"scan_upload_authorized", &json!({"id":w.object.id,"sha256":w.hash,"bytes":w.object.size,"consumed":true})).await?;
+                tx.commit().await?;
                 self.call(s, &url, Some((file, w.object.size))).await?
             }
             _ => return Ok(Outcome::Stop("upload_denied")),
@@ -402,7 +423,7 @@ async fn step(s: &AppState, provider: &dyn Provider) -> Result<()> {
         )
         .await?
         {
-            return Ok(Outcome::Retry(60));
+            return Ok(Outcome::Quota);
         }
         let public = authorized(s, &w, true).await?;
         if !public && !authorized(s, &w, false).await? {
@@ -416,7 +437,18 @@ async fn step(s: &AppState, provider: &dyn Provider) -> Result<()> {
     let mut analysis = w.analysis.clone();
     let mut report_id = None;
     let mut delay = 0;
-    let state = match attempt.unwrap_or(Outcome::Retry(30)) {
+    let still_authorized:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM artifacts a JOIN agent_tasks t ON t.id=a.task_id WHERE a.id=? AND a.requested=1 AND a.permission!='none' AND t.state NOT IN ('cancelled','rejected'))").bind(&id).fetch_one(&mut *tx).await?;
+    let outcome = if still_authorized {
+        attempt.unwrap_or(Outcome::Retry(30))
+    } else {
+        Outcome::Stop("revoked")
+    };
+    let state = match outcome {
+        Outcome::Quota => {
+            sqlx::query("UPDATE scan_jobs SET state='retry',error='quota',next_at=unixepoch()+60 WHERE provider='vt' AND sha256=?").bind(&w.hash).execute(&mut *tx).await?;
+            tx.commit().await?;
+            return Ok(());
+        }
         Outcome::Report(v) => match evaluate(&v, &w.hash, s.cfg.vt_ttl) {
             Ok((verdict, raw, expires)) => {
                 report_id=Some(sqlx::query("INSERT INTO scan_reports(provider,sha256,verdict,raw,expires) VALUES('vt',?,?,?,?)").bind(&w.hash).bind(verdict).bind(raw.to_string()).bind(expires).execute(&mut *tx).await?.last_insert_rowid());
@@ -589,6 +621,32 @@ mod tests {
             .unwrap();
         assert_eq!(status(s, id).await.unwrap(), "expired");
         request(s, id, None).await.unwrap();
+        step(s, &vt).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        let other = task(s).await;
+        let duplicate = upload(s, &other, "duplicate.bin", b"only synthetic".to_vec()).await;
+        let other_id = duplicate["id"].as_str().unwrap();
+        assert_eq!(status(s, other_id).await.unwrap(), "not_scanned");
+        assert!(report(s, other_id, false).await.unwrap()["evidence"].is_null());
+        decide(
+            s,
+            other_id,
+            &json!({"action":"hash","sha256":hash,"reason":"consent"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status(s, other_id).await.unwrap(), "no_detection");
+        decide(
+            s,
+            id,
+            &json!({"action":"none","sha256":hash,"reason":"revoke"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status(s, id).await.unwrap(), "not_scanned");
+        assert_eq!(status(s, other_id).await.unwrap(), "no_detection");
+        let sensitive = upload(s, &other, "README.txt", b"password: private".to_vec()).await;
+        assert!(decide(s,sensitive["id"].as_str().unwrap(),&json!({"action":"public","confirm_public_upload":true,"sha256":sensitive["sha256"],"reason":"sensitive"})).await.is_err());
         step(s, &vt).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 4);
         let audit: String =

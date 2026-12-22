@@ -96,6 +96,7 @@ async fn consume(
     parent: &str,
     depth: usize,
     limit: u64,
+    secret: &str,
 ) -> Result<()> {
     let mut magic = [0; 4];
     for _ in 0..128 {
@@ -122,6 +123,13 @@ async fn consume(
         let (path, dir, encrypted, declared): (String, bool, bool, u64) =
             serde_json::from_slice(&buf[..n])?;
         j.report["listed"] = json!(true);
+        if encrypted {
+            j.report["encrypted"] = json!(true);
+        }
+        ensure!(
+            secret.len() < 6 || !path.contains(secret),
+            "条目名称含输入凭据"
+        );
         j.report["last_entry"] = json!(path);
         safe_name(&mut seen, &path, dir)?;
         ensure!(
@@ -147,10 +155,20 @@ async fn consume(
                 sink.write(j, &buf[..count]).await?;
             }
             sink.finish(&mut o).await?;
+            if !secret.is_empty()
+                && o.meta["text"]["preview"]
+                    .as_str()
+                    .is_some_and(|p| p.contains(secret))
+            {
+                o.meta["text"] = serde_json::Value::Null;
+                o.meta["sensitive"] = json!(true);
+            }
             ensure!(o.size == declared, "内容长度不符");
             o.meta["encrypted"] = json!(encrypted);
             j.report["readable"] = json!(true);
         }
+        j.metadata_bytes += o.name.len() + serde_json::to_vec(&o.meta)?.len();
+        ensure!(j.metadata_bytes <= 64 << 20, "清单元数据总量超限");
         j.objects.push(o);
     }
     Ok(())
@@ -173,6 +191,7 @@ async fn run(
         parent,
         depth,
         bytes.saturating_mul(300).max(64 << 20),
+        secret,
     )
     .await;
     if result.is_err()
@@ -218,6 +237,9 @@ pub async fn inspect(j: &mut Job, secret: &str) -> Result<()> {
     }
     j.report = json!({"analysis_id":j.id,"volumes":j.roots,"listed":false,"readable":false,"integrity":false,"complete":false,"executed":false});
     let first = &inputs[0];
+    if first.meta["sensitive"] == true {
+        bail!("凭据文件不允许归档");
+    }
     let style = vols[0].style;
     ensure!(ids.len() == 1 || style != "single", "不支持的分卷命名");
     for (i, v) in vols.iter().enumerate() {
@@ -244,6 +266,9 @@ pub async fn inspect(j: &mut Job, secret: &str) -> Result<()> {
     j.report["format"] = json!(fmt.unwrap_or(&first.kind));
     let mut queue = VecDeque::new();
     let mut warnings = vec![];
+    if first.meta["pe"]["installer_hint"].is_string() && fmt.is_none() {
+        warnings.push("安装器内部内容未确认".into());
+    }
     if let Some(fmt) = fmt {
         let r = Request {
             paths: names,
@@ -367,6 +392,13 @@ pub async fn inspect(j: &mut Job, secret: &str) -> Result<()> {
     j.report["entry_count"] = json!(j.objects.len());
     j.report["bytes"] = json!(j.progress);
     j.report["types"] = json!(kinds);
+    j.report["active_files"] = json!(j
+        .objects
+        .iter()
+        .chain(&inputs)
+        .filter(|o| o.meta["active"] == true)
+        .count());
+    j.report["risk_summary"] = json!({"requires_scan":true,"nested_archives":j.objects.iter().filter(|o|o.meta["archive"].is_string()).count(),"unresolved":warnings.len(),"untrusted_text":docs.len(),"policy":"all_files"});
     j.report["documents"] = json!(docs.into_iter().take(20).collect::<Vec<_>>());
     j.report["fingerprint"] = json!(format!("{:x}", h.finalize()));
     j.report["complete"] = json!(warnings.is_empty());
