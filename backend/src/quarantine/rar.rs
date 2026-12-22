@@ -10,8 +10,9 @@
 // is not available, and in source code comments of resulting package.
 
 //! RAR_TEST delivers decompressed blocks to the caller without extracting paths.
-use super::decoder::{begin, chunk, end};
+use super::decoder::{begin, chunk, end, Request};
 use anyhow::{ensure, Result};
+use rars::{ArchiveReadOptions, ArchiveReader};
 use std::{ffi::CString, ptr};
 use unrar_ng_sys::*;
 
@@ -69,8 +70,48 @@ fn check(code: i32, ctx: &Context<'_>) -> Result<()> {
     }
 }
 
-pub fn decode(name: &str, secret: &str, parts: usize) -> Result<()> {
-    let name = CString::new(name)?;
+// UnRAR can also return ERAR_END_ARCHIVE on EOF in a service or end header.
+// Independently walk all physical headers, including encrypted ones. Require
+// explicit end records and agreement with the logical entries actually read.
+fn verify_headers(req: &Request, secret: &str, decoded: usize) -> Result<()> {
+    let mut entries = 0;
+    let mut continued = None;
+    for (index, path) in req.paths.iter().enumerate() {
+        let options = ArchiveReadOptions::with_optional_password(
+            (!secret.is_empty()).then_some(secret.as_bytes()),
+        )
+        .with_max_header_count(200_000)
+        .with_max_header_bytes(64 << 20);
+        let volume = ArchiveReader::read_reader_with_options(std::fs::File::open(path)?, options)?;
+        ensure!(volume.truncation().is_none() && volume.header_damage().is_empty());
+        ensure!(volume.end_block_offset().is_some());
+        ensure!(volume.sfx_offset() as u64 == if index == 0 { req.offset } else { 0 });
+        ensure!(matches!(
+            (&volume, req.format.as_str()),
+            (rars::Archive::Rar15To40(_), "rar4") | (rars::Archive::Rar50Plus(_), "rar5")
+        ));
+        ensure!(volume.volume_index().is_none_or(|n| n == index as u64));
+        ensure!(volume.has_next_volume() == Some(index + 1 < req.paths.len()));
+        for member in volume.member_refs() {
+            ensure!(!member.is_redirection() && !member.name_bytes().contains(&0));
+            ensure!(member.is_split_before() == continued.is_some());
+            if let Some(previous) = continued.take() {
+                ensure!(previous == member.name_bytes());
+            } else {
+                entries += 1;
+            }
+            if member.is_split_after() {
+                continued = Some(member.name_bytes().to_vec());
+            }
+        }
+    }
+    ensure!(continued.is_none() && entries == decoded);
+    Ok(())
+}
+
+pub fn decode(req: &Request, secret: &str) -> Result<()> {
+    let name = CString::new(req.paths[0].as_str())?;
+    let mut decoded = 0;
     let mut context = Context {
         secret,
         missing: false,
@@ -119,12 +160,13 @@ pub fn decode(name: &str, secret: &str, parts: usize) -> Result<()> {
             let code = RARProcessFile(h, RAR_TEST, ptr::null_mut(), ptr::null_mut());
             check(code, &context)?;
             end()?;
+            decoded += 1;
         }
         check(RARCloseArchive(h), &context)?;
     }
     ensure!(
-        !context.missing && context.changes + 1 == parts,
+        !context.missing && context.changes + 1 == req.paths.len(),
         "unexpected volumes"
     );
-    Ok(())
+    verify_headers(req, secret, decoded)
 }

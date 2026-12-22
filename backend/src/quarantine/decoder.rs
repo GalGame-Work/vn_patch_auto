@@ -98,7 +98,7 @@ fn special(mode: u32) -> bool {
 fn decode(req: &Request, secret: &str) -> Result<()> {
     let fmt = req.format.as_str();
     if fmt.starts_with("rar") {
-        return rar::decode(&req.paths[0], secret, req.paths.len());
+        return rar::decode(req, secret);
     }
     let input = BufReader::with_capacity(131072, Parts::open(&req.paths, req.offset, req.spanned)?);
     match fmt {
