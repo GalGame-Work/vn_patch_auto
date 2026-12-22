@@ -727,15 +727,16 @@
               </div>{/each}
           </details>
         {/if}
-        <label>
-          操作依据<input
-            type="text"
-            bind:value={reason}
-            placeholder="说明授权来源或复核意见，勿填密码或密钥"
-            maxlength="1024"
-          />
-        </label>
-        <p class="warn small">
+        <label for="scan-reason">操作依据</label>
+        <input
+          id="scan-reason"
+          aria-describedby="scan-disclosure"
+          type="text"
+          bind:value={reason}
+          placeholder="说明授权来源或复核意见，勿填密码或密钥"
+          maxlength="1024"
+        />
+        <p id="scan-disclosure" class="warn small">
           查询会对外披露 SHA-256。公开送检可能向第三方共享完整文件，无法撤回。仅对当前文件生效。
         </p>
         <div class="line">
@@ -761,10 +762,16 @@
             撤销授权
           </button>
         </div>
-        {#if d.scan.configured && !d.metadata.sensitive && d.size_bytes <= 650000000}
-          <label>
-            <input type="checkbox" bind:checked={confirm} /> 我有权将当前文件公开送检，接受可能被共享的风险
-          </label>
+        {#if d.scan.configured && !d.metadata.sensitive && d.manifest?.complete && d.manifest.integrity && d.size_bytes <= 650000000 && d.scan_status !== 'invalidated'}
+          <div class="line">
+            <input
+              id="public-consent"
+              type="checkbox"
+              aria-describedby="scan-disclosure"
+              bind:checked={confirm}
+            />
+            <label for="public-consent">我有权将当前文件公开送检，接受可能被共享的风险</label>
+          </div>
           <button
             class="btn btn-danger"
             disabled={!reason.trim() || !confirm || busy}
@@ -772,6 +779,10 @@
           >
             允许查询无结果后公开上传一次
           </button>
+        {:else if d.scan.configured}
+          <p class="muted">
+            公开上传要求整组分析完整、文件校验有效、不含疑似凭据，并且当前文件不超过 650 MB。
+          </p>
         {/if}
         <div class="line">
           {#each ['hold', 'reject', 'reviewed'] as a}<button

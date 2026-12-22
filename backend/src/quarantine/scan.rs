@@ -43,6 +43,23 @@ pub async fn report(s: &AppState, id: &str, admin: bool) -> Result<Value> {
     Ok(data)
 }
 
+// Validate inside the same write transaction as the grant or its consumption.
+// An uninspected container might still hide credentials or other private data.
+async fn public_allowed(db: &mut sqlx::SqliteConnection, id: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM artifacts a JOIN artifact_jobs j ON j.id=a.analysis_id
+         WHERE a.id=? AND a.size_bytes<=? AND j.task_id=a.task_id AND j.operation='inspect'
+         AND j.state='complete' AND json_extract(j.result,'$.integrity')=1
+         AND json_extract(j.result,'$.complete')=1 AND NOT EXISTS(
+           SELECT 1 FROM artifacts b WHERE b.analysis_id=a.analysis_id
+           AND json_extract(b.metadata,'$.sensitive')=1))",
+    )
+    .bind(id)
+    .bind(MAX as i64)
+    .fetch_one(db)
+    .await?)
+}
+
 pub async fn decide(s: &AppState, id: &str, v: &Value) -> Result<Value> {
     let action = v["action"].as_str().context("操作缺失")?;
     if action == "retry" {
@@ -65,10 +82,10 @@ pub async fn decide(s: &AppState, id: &str, v: &Value) -> Result<Value> {
             );
             if action == "public" {
                 ensure!(s.cfg.vt_key.is_some(), "未配置扫描服务");
-                let denied:bool=sqlx::query_scalar("SELECT size_bytes>? OR coalesce(json_extract(metadata,'$.sensitive'),0) OR EXISTS(
-                    SELECT 1 FROM artifacts b WHERE b.analysis_id=a.analysis_id AND json_extract(b.metadata,'$.sensitive')=1
-                ) FROM artifacts a WHERE id=?").bind(MAX as i64).bind(id).fetch_one(&mut *tx).await?;
-                ensure!(!denied, "超限或含疑似凭据，禁止公开送检");
+                ensure!(
+                    public_allowed(&mut tx, id).await?,
+                    "分析不完整、超限或含疑似凭据，禁止公开送检"
+                );
             }
             sqlx::query("UPDATE artifacts SET permission=?,requested=0 WHERE id=?")
                 .bind(action)
@@ -250,9 +267,11 @@ impl Provider for VirusTotal {
                 }
                 // Public upload is a one-shot grant. A crash must not replay an ambiguous POST.
                 let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+                if !public_allowed(&mut tx, &w.object.id).await? {
+                    return Ok(Outcome::Stop("upload_denied"));
+                }
                 let changed=sqlx::query("UPDATE artifacts SET permission='hash' WHERE id=? AND sha256=? AND permission='public' AND requested=1
-                    AND EXISTS(SELECT 1 FROM agent_tasks t WHERE t.id=artifacts.task_id AND t.state NOT IN ('cancelled','rejected'))
-                    AND NOT EXISTS(SELECT 1 FROM artifacts b WHERE b.analysis_id=artifacts.analysis_id AND json_extract(b.metadata,'$.sensitive')=1)")
+                    AND EXISTS(SELECT 1 FROM agent_tasks t WHERE t.id=artifacts.task_id AND t.state NOT IN ('cancelled','rejected'))")
                     .bind(&w.object.id).bind(&w.hash).execute(&mut *tx).await?;
                 if changed.rows_affected() != 1 {
                     return Ok(Outcome::Stop("revoked"));
@@ -341,7 +360,7 @@ fn evaluate(data: &Value, hash: &str, ttl: i64) -> Result<(&'static str, Value, 
         }
         match category {
             "malicious" | "suspicious" => suspicious = true,
-            "harmless" | "undetected" if e["result"].is_null() => (),
+            "harmless" | "undetected" if e.get("result").is_some_and(Value::is_null) => (),
             _ => partial = true,
         }
     }
@@ -544,6 +563,12 @@ mod tests {
             assert!(evaluate(&data, "wrong", 100).is_err());
         }
         let mut v = fixture(&h, "undetected");
+        v["data"]["attributes"]["last_analysis_results"]["Demo"]
+            .as_object_mut()
+            .unwrap()
+            .remove("result");
+        assert_eq!(evaluate(&v, &h, 100).unwrap().0, "partial");
+        let mut v = fixture(&h, "undetected");
         v["data"]["attributes"]["last_analysis_stats"]["malicious"] = json!(2);
         assert_eq!(evaluate(&v, &h, 100).unwrap().0, "partial");
         for url in [
@@ -570,6 +595,11 @@ mod tests {
         let obj = upload(s, &t, "sample.dat", b"only synthetic".to_vec()).await;
         let id = obj["id"].as_str().unwrap();
         let hash = obj["sha256"].as_str().unwrap();
+        let public = json!({"action":"public","sha256":hash,"confirm_public_upload":true,"reason":"fixture"});
+        assert!(decide(s, id, &public).await.is_err());
+        crate::quarantine::tests::inspect(s, &t, json!([id]), "")
+            .await
+            .unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = calls.clone();
         let h = hash.to_string();

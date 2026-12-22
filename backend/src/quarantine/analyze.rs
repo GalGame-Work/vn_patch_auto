@@ -127,7 +127,7 @@ async fn consume(
             j.report["encrypted"] = json!(true);
         }
         ensure!(
-            secret.len() < 6 || !path.contains(secret),
+            secret.is_empty() || !path.contains(secret),
             "条目名称含输入凭据"
         );
         j.report["last_entry"] = json!(path);
